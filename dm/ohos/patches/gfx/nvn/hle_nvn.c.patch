@@ -1,5 +1,3 @@
-diff --git a/gfx/nvn/hle_nvn.c b/gfx/nvn/hle_nvn.c
-index f81d21b90..48a9a693d 100644
 --- a/gfx/nvn/hle_nvn.c
 +++ b/gfx/nvn/hle_nvn.c
 @@ -20,6 +20,12 @@
@@ -24,7 +22,7 @@ index f81d21b90..48a9a693d 100644
  // ---------- Slot table, thunks, unimplemented stubs ----------
  typedef struct { _Atomic uint64_t cnt; void *fn; } nvn_slot_t;
  nvn_slot_t nvn_slot[NVN_NFUNC];                 // The thunk accesses it by i*16; the layout must not change
-@@ -66,11 +74,31 @@ void *nvn_real[NVN_NFUNC];               // DM_NVN_PROF: the real implementation
+@@ -66,11 +74,31 @@
  _Atomic uint64_t nvn_prof_ticks[NVN_NFUNC]; // DM_NVN_PROF: cumulative time of each function (cntvct counts)
  static uint8_t g_unimpl_seen[NVN_NFUNC];
  
@@ -57,7 +55,7 @@ index f81d21b90..48a9a693d 100644
      }
      return 0;
  }
-@@ -141,6 +169,7 @@ NVN(nvnDeviceInitialize, NVNboolean, NVNdevice *d, const NVNdeviceBuilder *b) {
+@@ -141,6 +169,7 @@
      o->origin = NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT; mtl_set_origin_lower_left(1);   // NVN's default; every game so far switched to upper-left right away, Link's Awakening keeps it
      mtl_device_reset_depth();   // NVN's default depth mode: near = -w (GL), fresh per-device shader count
      OLOG("DeviceInitialize %p flags=%#x", (void *)d, o->flags);
@@ -65,7 +63,7 @@ index f81d21b90..48a9a693d 100644
      return 1;
  }
  NVN(nvnDeviceFinalize, void, NVNdevice *d) { ((dev_t_ *)d)->magic = 0; }
-@@ -1703,7 +1732,9 @@ NVN(nvnQueueInitialize, NVNboolean, NVNqueue *q, const NVNqueueBuilder *b) {
+@@ -1703,7 +1732,9 @@
      // not rewrite that queue state (Xenoblade 2 creates its queue first).
      *(queue_t *)q = (queue_t){MAGIC('Q', 'U', 'E', 'U'), d, 0,
                              !d || ((const dev_t_ *)d)->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT, nvn_new_serial()};
@@ -76,7 +74,7 @@ index f81d21b90..48a9a693d 100644
  }
  NVN(nvnQueueFinalize, void, NVNqueue *q) {
      nvn_queue_forget((queue_t *)q);
-@@ -1916,7 +1947,12 @@ static __attribute__((noinline, cold)) uint8_t *cmd_alloc_slow(cmd_t *o, uint32_
+@@ -1916,7 +1947,12 @@
          o->cb((NVNcommandBuffer *)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, size, o->cb_data);
      }
      if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.bytes += size; g_cs.recs++; pthread_mutex_unlock(&g_cs_mu); }
@@ -90,7 +88,7 @@ index f81d21b90..48a9a693d 100644
      if (o->recording == 2) { o->begin = p; o->recording = 1; }
      if (o->recording) cmd_own_at(o, p);
      if (o->recording) {
-@@ -1993,7 +2029,7 @@ static inline __attribute__((always_inline)) int nvn_piece_record(const void *li
+@@ -1993,7 +2029,7 @@
      if (__builtin_expect(rem < 8u, 0)) { memset(h, 0, sizeof *h); return nvn_piece_record_bad(list, v, p, pe, h); }
      memcpy(h, p, sizeof *h);
      uint32_t sz = h->size;
@@ -99,7 +97,7 @@ index f81d21b90..48a9a693d 100644
      return nvn_piece_record_bad(list, v, p, pe, h);
  }
  // In real NVN (verified in SDK 1.6.0 subsdk1: 0x7c3ec / 0x7c668), FenceSync and WaitSync write control-memory tokens (opcodes 5 / 6), never command memory.
-@@ -5656,6 +5692,7 @@ NVN_NOPROTO(nvnCommandBufferSetControlMemoryCallbackEnabled, void, NVNcommandBuf
+@@ -5656,6 +5692,7 @@
  // The host identifies stages by the control section and does not use the extension field: convert to plain NVNshaderData and hand it to SetShaders.
  typedef struct { NVNbufferAddress data; const void *control; uint64_t ext; } shader_data_ext;
  NVN_NOPROTO(nvnProgramSetShadersExt, NVNboolean, NVNprogram *p, int n, const shader_data_ext *sd) {
