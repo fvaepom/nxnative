@@ -87,7 +87,7 @@ for sh in sorted((DM / 'gfx/vk/shaders').glob('*.*')):
 
 def srcs(*globs): return [p for g in globs for p in sorted(DM.glob(g))]
 HOST = [p for p in srcs('host/*.c') if p.name not in ('hle_movie_avc.c', 'hle_movie_av1.c', 'game_profile_rt.c')]   # OHOS stubs in dm/ohos: movie_avc_ohos.c, movie_av1_stub_ohos.c; game_profile.c is upstream's runtime profile loader
-GFX = srcs('gfx/*.c', 'gfx/nvn/*.c', 'gfx/tex/*.c')
+GFX = [p for p in srcs('gfx/*.c', 'gfx/nvn/*.c', 'gfx/tex/*.c') if p.name not in ('nvn_arch_trim.c',)]   # Mac Metal-only PSO archive trimmer (called by nvn_mtl.m)
 # the platform-neutral Vulkan replay backend (dm/gfx/vk); only its present/window file is OHOS-specific (dm/ohos/gfx_vk_present_ohos.c)
 VKB = srcs('gfx/vk/gfx_common.c', 'gfx/vk/gfx_vk_core.c', 'gfx/vk/gfx_vk_exec.c', 'gfx/vk/gfx_vk_shader.c', 'gfx/vk/gfx_vk_tex.c')
 if a.gfx == 'null': VKB = srcs('gfx/vk/gfx_common.c', 'gfx/vk/gfx_null.c')
