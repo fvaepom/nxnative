@@ -133,6 +133,23 @@ const vkfmt_t *vk_fmt(int f) {
                 VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(V.pd, VK_FORMAT_S8_UINT, &fp);
                 if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) o->vk = VK_FORMAT_D24_UNORM_S8_UINT;
             }
+#if defined(DM_OHOS)
+            // Maleoon (vendor 0x19e5) advertises D32_SFLOAT_S8_UINT (0x36) and on Maleoon 935 (device 0x20021000)
+            // also X8_D24 (0x33) / D32_SFLOAT (0x34) as depth-stencil attachments, yet vkCreateGraphicsPipelines
+            // fails (-1) with them. Downgrade to D24_UNORM_S8_UINT when supported (DM_VK_FORCE_D24S8=0 disables).
+            if (V.props.vendorID == 0x19e5u && (f == 0x33 || f == 0x34 || f == 0x36)) {
+                const char *e = getenv("DM_VK_FORCE_D24S8");
+                int allow = !(e && !atoi(e));
+                int force_all = (e && atoi(e) > 0) || V.props.deviceID == 0x20021000u;
+                if (allow && (f == 0x36 || force_all)) {
+                    VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(V.pd, VK_FORMAT_D24_UNORM_S8_UINT, &fp);
+                    if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+                        VKLOG("Maleoon depth format %#x (VkFormat %d) -> VK_FORMAT_D24_UNORM_S8_UINT", f, o->vk);
+                        o->vk = VK_FORMAT_D24_UNORM_S8_UINT;
+                    }
+                }
+            }
+#endif
             o->depth = f >= 0x32 && f <= 0x36; o->stencil = f == 0x31 || f == 0x35 || f == 0x36 || (f == 0x31);
             o->compressed = o->bw > 1 || o->bh > 1;
             o->is_int = e.kind == K_INT || e.kind == K_SINT; o->is_sint = e.kind == K_SINT; o->kind = 1;
@@ -899,7 +916,35 @@ static void swizzle_init(void) {
     s = getenv("DM_VK_LOGVIEW"); g_swizzle_log = s && atoi(s) > 0;
 }
 __thread VkFormat vk_view_fmt; __thread uint32_t vk_view_layers;
+#if defined(DM_OHOS)
+static uint32_t vk_fmt_texel_bytes(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT:
+        return 1;
+    case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
+    case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SNORM: case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT: case VK_FORMAT_R16_SFLOAT:
+        return 2;
+    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+    case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R16G16_SNORM: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16_SFLOAT:
+    case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT: case VK_FORMAT_R32_SFLOAT:
+        return 4;
+    case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_SNORM: case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R16G16B16A16_SFLOAT:
+    case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32_SFLOAT:
+        return 8;
+    case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_R32G32B32A32_SFLOAT:
+        return 16;
+    default: return 0;
+    }
+}
 VkImageView vk_tex_view(const tex_t *t, const view_t *vw, int dim, int arrayed, int as_attachment, vkimg_t **img_out) {
+    return vk_tex_view_fmt(t, vw, dim, arrayed, as_attachment, VK_FORMAT_UNDEFINED, img_out);
+}
+VkImageView vk_tex_view_fmt(const tex_t *t, const view_t *vw, int dim, int arrayed, int as_attachment, VkFormat fmt_override, vkimg_t **img_out) {
+#else
+VkImageView vk_tex_view(const tex_t *t, const view_t *vw, int dim, int arrayed, int as_attachment, vkimg_t **img_out) {
+#endif
     vkimg_t *im = vk_tex(t); if (img_out) *img_out = im;
     if (!im) return VK_NULL_HANDLE;
     if (as_attachment) { im->wseq = ++g_wseq; im->gpu_w = 1; } else if (im->novl) alias_check(im);
@@ -956,6 +1001,19 @@ VkImageView vk_tex_view(const tex_t *t, const view_t *vw, int dim, int arrayed, 
     VkFormat fmt = f->vk;
     const vkfmt_t *imf = vk_fmt(im->nvn_format);   // (a BC format decoded on the CPU counts as compressed: its view keeps the decoded image's format)
     if ((im->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT) || (f->compressed || f->dec) != (imf->compressed || imf->dec) || (f->dec && f->vk != imf->vk) || (f->dec && f->dbpp != imf->dbpp)) fmt = im->fmt;   // depth views and block-size changes keep the image's format
+#if defined(DM_OHOS)
+    // Storage image format aliasing (e.g. FFT's uirender.tec reads RGBA8Unorm window texture through an r32ui view):
+    // when the shader declares a compatible same-texel-size format on a mutable uncompressed colour image, cast the view.
+    if (fmt_override != VK_FORMAT_UNDEFINED && fmt_override != fmt && !as_attachment &&
+        im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && !im->fixed_fmt && !f->compressed && !f->dec &&
+        vk_fmt_texel_bytes(fmt_override) && vk_fmt_texel_bytes(fmt_override) == vk_fmt_texel_bytes(im->fmt)) {
+        VkFormatProperties ofp; vkGetPhysicalDeviceFormatProperties(V.pd, fmt_override, &ofp);
+        if (ofp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) {
+            fmt = fmt_override;
+            swz = (VkComponentMapping){0};   // storage image views must use identity swizzle
+        }
+    }
+#endif
     if (im->fixed_fmt && fmt != im->fmt && fmt != srgb_twin(im->fmt)) { fmt = im->fmt; static int n; if (n++ < 8) VKLOG("[RED] view format %d of a format-listed image (%d, DM_VK_UBWC): the image's own used", f->vk, im->fmt); }
     pthread_mutex_lock(&g_view_mu);
     // Count before cache hits; the startup logging flag avoids per-hit environment reads.

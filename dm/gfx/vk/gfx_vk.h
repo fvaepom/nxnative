@@ -78,6 +78,7 @@ typedef struct {
     int dev_ext_ohos_memory;   // VK_OHOS_external_memory enabled: the pool import path (ohos_vk_platform.h) may run
     int has_desc_idx, has_desc_idx_img;   // Vulkan 1.2 NonUniform descriptor indexing for bindless pools
     int has_frag_atomics, has_vert_atomics;   // SSBO writes/atomics in fragment / vertex-pipeline stages (pool_seen)
+    int has_int64;   // VkPhysicalDeviceFeatures::shaderInt64 (0 on Maleoon 935: triggers SPIR-V Int64->uvec2 lowering)
 #endif
     float max_aniso;
 } vkdev_t;
@@ -167,6 +168,9 @@ uint64_t vk_tex_write_fence(const tex_t *t);                     // last GPU wri
 void vk_lrz_forget(vkimg_t *im);                                 // an image is being dropped: the pass code forgets it (gfx_vk_exec.c)
 int vk_window_bottom_up(void);                                   // the game draws in lower-left origin mode: its window image is stored bottom-up (gfx_vk_exec.c)
 VkImageView vk_tex_view(const tex_t *t, const view_t *v, int dim, int arrayed, int as_attachment, vkimg_t **img_out);   // a view for sampling / storage / rendering
+#if defined(DM_OHOS)
+VkImageView vk_tex_view_fmt(const tex_t *t, const view_t *v, int dim, int arrayed, int as_attachment, VkFormat fmt_override, vkimg_t **img_out);
+#endif
 int vk_tex_is_live(const tex_t *t);
 void vk_pool_life_rlock(void);
 void vk_pool_life_runlock(void);

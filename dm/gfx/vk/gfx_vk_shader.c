@@ -3,6 +3,9 @@
 // The translator numbers every stage's bindings from 0 in set 0; at module creation each stage's bindings move to a set of its own (vertex 0, fragment 1,
 // geometry 2, tessellation 3 / 4; compute 0) by rewriting the DescriptorSet decorations, so a program's stages never collide.
 #include "gfx_vk.h"
+#if defined(DM_OHOS)
+#include "spv_lower_int64.h"
+#endif
 #include "nvn_hmap.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <fcntl.h>
@@ -1291,6 +1294,7 @@ vkshader_t *vk_shader(uint64_t key, int stage) {
         nw = o; } }
 #if defined(DM_OHOS)
     nw = spv_strip_sparse_psb(w, nw);
+    if (!V.has_int64) spv_lower_int64(&w, &nw);
     if (!V.has_viewport_index && stage != 1 && stage != 5) spv_strip_viewport_layer(&w, &nw);
     spv_nminmax(w, nw);
     if (stage == 5) {

@@ -212,6 +212,8 @@ void vk_init(void) {
 #if defined(DM_OHOS)
     V.has_frag_atomics = ff.features.fragmentStoresAndAtomics != 0;
     V.has_vert_atomics = ff.features.vertexPipelineStoresAndAtomics != 0;
+    { const char *no_i64 = getenv("DM_VK_NO_INT64");
+      V.has_int64 = !(no_i64 && atoi(no_i64)) && (ff.features.shaderInt64 != 0); }
     if (v12) {
         VkPhysicalDeviceVulkan12Properties p12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
         VkPhysicalDeviceProperties2 pp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p12};
@@ -223,10 +225,10 @@ void vk_init(void) {
                          V.props.limits.maxPerStageDescriptorSamplers >= 1024;
         V.has_desc_idx_img = allow_di && f12.descriptorIndexing && f12.shaderStorageImageArrayNonUniformIndexing &&
                              V.props.limits.maxPerStageDescriptorStorageImages >= 4096;
-        VKLOG("desc-idx: idx=%u rtArr=%u partBound=%u nonUnif=%u nonUnifImg=%u uabSamp=%u fAtom=%d vAtom=%d bda=%d minSSBO=%llu minUBO=%llu -> use=%d/%d | perStage(img=%u samp=%u sto=%u) | cs(inv=%u sz=%u/%u/%u smem=%u woFmt=%u)",
+        VKLOG("desc-idx: idx=%u rtArr=%u partBound=%u nonUnif=%u nonUnifImg=%u uabSamp=%u fAtom=%d vAtom=%d bda=%d int64=%d minSSBO=%llu minUBO=%llu -> use=%d/%d | perStage(img=%u samp=%u sto=%u) | cs(inv=%u sz=%u/%u/%u smem=%u woFmt=%u)",
               f12.descriptorIndexing, f12.runtimeDescriptorArray, f12.descriptorBindingPartiallyBound,
               f12.shaderSampledImageArrayNonUniformIndexing, f12.shaderStorageImageArrayNonUniformIndexing,
-              f12.descriptorBindingSampledImageUpdateAfterBind, V.has_frag_atomics, V.has_vert_atomics, V.has_bda,
+              f12.descriptorBindingSampledImageUpdateAfterBind, V.has_frag_atomics, V.has_vert_atomics, V.has_bda, V.has_int64,
               (unsigned long long)V.props.limits.minStorageBufferOffsetAlignment, (unsigned long long)V.props.limits.minUniformBufferOffsetAlignment,
               V.has_desc_idx, V.has_desc_idx_img,
               V.props.limits.maxPerStageDescriptorSampledImages, V.props.limits.maxPerStageDescriptorSamplers,
