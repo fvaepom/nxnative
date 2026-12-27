@@ -31,6 +31,7 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "nvn_gmem_map.h"
 #include "nvn_mtl.h"
 #import "nvn_gpuarchiver.h"
+#include "nvn_arch_trim.h"
 #include "nvn_queue.h"
 #include <mach/mach.h>
 #include "nvn_obj.h"
@@ -642,7 +643,7 @@ static int small_working_set(uint64_t working_set) { return working_set && worki
 // warn/critical events while Metal's residency set approaches recommendedMaxWorkingSetSize, leaving
 // idle uploaded textures, recycled render-target heaps and staging slabs resident until command buffers
 // fail with kIOGPUCommandBufferCallbackErrorOutOfMemory (GitHub issue #3940).
-// Returns 0 below 75%, 1 at [75%, 85%) (periodic idle-texture sweep), 2 at [85%, 92%) (rate-limited trim
+// Returns 0 below 75%, 1 at [75%, 85%) (periodic idle-texture sweep and 0.5 s drawn-over render-target pass), 2 at [85%, 92%) (rate-limited trim
 // at warn cutoff), and 3 at >= 92% (rate-limited trim at critical cutoff).
 static int res_budget_pressure(uint64_t res_bytes, uint64_t working_set) {
     if (!working_set || !res_bytes) return 0;
@@ -6998,12 +6999,14 @@ static void hm_rel(void *v) { CFRelease(v); }   // hm_get_id, hm_put_id and hm_d
 // own_alias_drop_pool_locked (nvn_owner.h), and so are retirement's waiting objects (own_retire_locked). What stays here under g_smu: the shared packaged textures
 // (g_pkg_share, weak, partitioned by pool) and the image descriptions (g_image_desc)
 static nvn_hmap g_pkg_share = {.klen = 8};   // pool address → malloc'ed nvn_hmap (alias_key → NvPkgRef)
-// Live GPU-only image descriptions, including those not used yet. A dynamic-resolution family declares its largest image before any particular resolution is used.
-// Keeping only descriptions here lets its first allocation cover that family exactly, without allocating every resolution or rounding to a power of two.
-// Indexed by both serial (for O(1) delete on Finalize) and pool (for O(k) pool finalize and resolution-family lookup) under g_smu.
-typedef struct image_desc_ent { tex_t t; struct image_desc_ent *prev, *next; } image_desc_ent;
-static nvn_hmap g_image_desc = {.klen = 8};        // serial → malloc'ed image_desc_ent, under g_smu
-static nvn_hmap g_image_desc_pool = {.klen = 8};   // pool → head of image_desc_ent list, under g_smu
+// Live image descriptions eligible for resolution families, including those not used yet. A dynamic-resolution family declares its largest image before any particular
+// resolution is used. Keeping only descriptions here lets its first allocation cover that family exactly, without allocating every resolution or rounding to a power of two.
+// Indexed by serial (O(1) delete on Finalize), pool (O(k) pool finalize), and {pool, off} (O(siblings) family lookup) under g_smu.
+typedef struct { uint64_t pool; int64_t off; } image_desc_loc;
+typedef struct image_desc_ent { tex_t t; struct image_desc_ent *pool_prev, *pool_next, *loc_prev, *loc_next; } image_desc_ent;
+static nvn_hmap g_image_desc = {.klen = 8};                         // serial → malloc'ed image_desc_ent, under g_smu
+static nvn_hmap g_image_desc_pool = {.klen = 8};                    // pool → head of pool_next list, under g_smu
+static nvn_hmap g_image_desc_loc = {.klen = sizeof(image_desc_loc)}; // {pool, off} → head of loc_next list, under g_smu
 // GPU-written compressible images and render targets, with or without the image flag: Ocarina of Time's dynamic-resolution depth buffer (COMPRESSIBLE alone, a VIRTUAL pool) made
 // 15 live Depth32Float descriptions of 1,882-1,920 pixels at one offset, 14.5 MB each, until they shared a heap. Display, video, linear and sparse images keep their own path
 enum { IMAGE_NOT_SHARED = NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET };
@@ -7011,22 +7014,41 @@ static int image_shape(const tex_t *t) {
     return t && t->pool && !t->has_layout && (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && !(t->d.flags & IMAGE_NOT_SHARED)
         && t->d.target == NVN_TEXTURE_TARGET_2D && t->d.depth == 1 && t->d.levels == 1 && t->d.samples <= 1 && !t->d.stride;
 }
+// The descriptions a resolution family may gather (image_texture): image_shape's compressible targets plus uncompressed writable images without COMPRESSIBLE, in
+// GPU-only or CPU-visible pools. Indiana Jones and the Great Circle registers each dynamic-resolution target at up to 64 sizes over one offset with IMAGE alone in
+// CPU_UNCACHED pools (6,652 extra textures, 9.6 GB, where the console holds one allocation). Block-compressed formats cannot be render targets or storage images.
+static int family_shape(const tex_t *t) {
+    return t && t->pool && !t->has_layout && (t->d.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE)) && !(t->d.flags & IMAGE_NOT_SHARED)
+        && t->d.target == NVN_TEXTURE_TARGET_2D && t->d.depth == 1 && t->d.levels == 1 && t->d.samples <= 1 && !t->d.stride
+        && !fmt_compressed(t->d.format);
+}
 static void image_desc_unlink_locked(image_desc_ent *e) {
     uint64_t pk = (uint64_t)(uintptr_t)e->t.pool;
-    if (e->prev) e->prev->next = e->next;
-    else if (e->next) nvn_hm_put(&g_image_desc_pool, &pk, e->next);
+    if (e->pool_prev) e->pool_prev->pool_next = e->pool_next;
+    else if (e->pool_next) nvn_hm_put(&g_image_desc_pool, &pk, e->pool_next);
     else nvn_hm_del(&g_image_desc_pool, &pk);
-    if (e->next) e->next->prev = e->prev;
-    e->prev = e->next = NULL;
+    if (e->pool_next) e->pool_next->pool_prev = e->pool_prev;
+    e->pool_prev = e->pool_next = NULL;
+    image_desc_loc lk = {pk, e->t.off};
+    if (e->loc_prev) e->loc_prev->loc_next = e->loc_next;
+    else if (e->loc_next) nvn_hm_put(&g_image_desc_loc, &lk, e->loc_next);
+    else nvn_hm_del(&g_image_desc_loc, &lk);
+    if (e->loc_next) e->loc_next->loc_prev = e->loc_prev;
+    e->loc_prev = e->loc_next = NULL;
 }
 static void image_desc_put_locked(image_desc_ent *e) {
     image_desc_ent *old = nvn_hm_put(&g_image_desc, &e->t.serial, e);
     if (old) { image_desc_unlink_locked(old); free(old); }
     uint64_t pk = (uint64_t)(uintptr_t)e->t.pool;
-    image_desc_ent *head = nvn_hm_get(&g_image_desc_pool, &pk);
-    e->prev = NULL; e->next = head;
-    if (head) head->prev = e;
+    image_desc_ent *phead = nvn_hm_get(&g_image_desc_pool, &pk);
+    e->pool_prev = NULL; e->pool_next = phead;
+    if (phead) phead->pool_prev = e;
     nvn_hm_put(&g_image_desc_pool, &pk, e);
+    image_desc_loc lk = {pk, e->t.off};
+    image_desc_ent *lhead = nvn_hm_get(&g_image_desc_loc, &lk);
+    e->loc_prev = NULL; e->loc_next = lhead;
+    if (lhead) lhead->loc_prev = e;
+    nvn_hm_put(&g_image_desc_loc, &lk, e);
 }
 static void image_desc_del_locked(uint64_t serial) {
     image_desc_ent *e = nvn_hm_del(&g_image_desc, &serial);
@@ -7037,7 +7059,9 @@ static void image_desc_del_locked(uint64_t serial) {
 static void image_desc_drop_pool(const void *pool) {   // caller holds g_smu
     uint64_t pk = (uint64_t)(uintptr_t)pool;
     for (image_desc_ent *e = nvn_hm_del(&g_image_desc_pool, &pk); e;) {
-        image_desc_ent *nx = e->next;
+        image_desc_ent *nx = e->pool_next;
+        image_desc_loc lk = {pk, e->t.off};
+        nvn_hm_del(&g_image_desc_loc, &lk);
         nvn_hm_del(&g_image_desc, &e->t.serial);
         free(e);
         e = nx;
@@ -7064,7 +7088,7 @@ uint64_t own_hook_frame(void) { return atomic_load(&g_cur_frame); }
 void mtl_tex_init(const tex_t *t) {
     if (!t->serial) return;
     movie_tex_reinit(t);
-    image_desc_ent *desc = image_shape(t) ? calloc(1, sizeof *desc) : NULL; if (desc) desc->t = *t;
+    image_desc_ent *desc = family_shape(t) ? calloc(1, sizeof *desc) : NULL; if (desc) desc->t = *t;
     os_unfair_lock_lock(&g_smu);
     own_tex_live_put_locked(t);
     if (desc) image_desc_put_locked(desc);
@@ -11434,10 +11458,10 @@ static void fam_decompress(const tex_t *t, id<MTLTexture> base0, MTLTextureUsage
         MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:d];
         if (sz.size > capacity) { capacity = sz.size; largest = d; }
     });
-    { uint64_t pk = (uint64_t)(uintptr_t)t->pool;
-      for (const image_desc_ent *e = nvn_hm_get(&g_image_desc_pool, &pk); e; e = e->next) {
+    { image_desc_loc lk = {(uint64_t)(uintptr_t)t->pool, t->off};
+      for (const image_desc_ent *e = nvn_hm_get(&g_image_desc_loc, &lk); e; e = e->loc_next) {
           const tex_t *other = &e->t;
-          if (other->off != t->off || other->d.format != t->d.format) continue;
+          if (other->d.format != t->d.format) continue;
           MTLTextureDescriptor *od = tex_desc(other, 0); if (!od) continue;
           if (other->d.samples <= 1) od.usage |= add_usage | (((add_usage & MTLTextureUsageShaderWrite) && pf_atomic(od.pixelFormat)) ? MTLTextureUsageShaderAtomic : 0);
           od.allowGPUOptimizedContents = NO;
@@ -11514,12 +11538,13 @@ static void fam_decompress(const tex_t *t, id<MTLTexture> base0, MTLTextureUsage
     static int logged;
     if (logged++ < 8) MLOG("resolution family decompressed for bindless image writes: pool=%p+%#llx format %#x (%lu sibling(s), %.1f MB)", (const void *)t->pool, (unsigned long long)t->off, t->d.format, (unsigned long)old_list.count, capacity / 1048576.0);
 }
-// Distinct compressible image descriptions at one NVN address alias physical memory, even while all their descriptor objects are live (LM3's resolution families).
+// Distinct compressible or writable image descriptions at one NVN address alias physical memory, even while all their descriptor objects are live (LM3's resolution families).
 // Single-description storage keeps the ordinary allocation. Families share an exact-sized placement heap, found through the existing alias table rather than a pool-lifetime owner.
-// Different formats, offsets, CPU-visible, sparse-tiled, linear, display, layered and multisample images keep their existing path. A virtual pool can hold ordinary images too.
+// Different formats, offsets, block-compressed, sparse-tiled, linear, display, layered and multisample images keep their existing path. A virtual pool can hold ordinary images too.
+// A CPU-visible pool's images join only a family (sizes that differ at one offset, or a family heap already there): one description alone is filled from its storage as before (tex_init_fill).
 // A changed layout is initialized by its GPU writer. Creating its descriptor must not zero another alias's live content in the earlier upload batch.
 static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
-    if (!image_shape(t) || !t->pool->mem || !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) return nil;
+    if (!family_shape(t) || !t->pool->mem) return nil;
     // Resolution families keep Metal's lossless compression by default (DM_NVN_FAMILY_NOCOMPRESS=1 forces uncompressed). Each family heap tracks the geometry whose compressed blocks
     // currently live in it (valid_wh): cross-size render-pass loads clear to 0 instead of decoding another size's compressed blocks (ASTRAL CHAIN's 1600x900 HDR glow after the 1440x810
     // pause menu, and Ocarina of Time's bloom chain), partial cross-size writes zero first, and cross-size reads return zeros without disturbing the live size
@@ -11546,15 +11571,20 @@ static id<MTLTexture> image_texture(const tex_t *t, MTLTextureDescriptor *d0) {
     });
     if (owner && !nocomp && !owner->compressed && du) d = du;
     if (!owner) {
-        uint64_t pk = (uint64_t)(uintptr_t)t->pool;
-        for (const image_desc_ent *e = nvn_hm_get(&g_image_desc_pool, &pk); e; e = e->next) {
-            const tex_t *other = &e->t;
-            if (other->off != t->off || other->d.format != t->d.format) continue;
-            family |= other->d.width != t->d.width || other->d.height != t->d.height;
-            MTLTextureDescriptor *od = tex_desc(other, 0); if (!od) continue;
-            if (nocomp) od.allowGPUOptimizedContents = NO;
-            MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:od];
-            if (sz.size > capacity) { capacity = sz.size; largest = od; }
+        image_desc_loc lk = {(uint64_t)(uintptr_t)t->pool, t->off};
+        const image_desc_ent *head = nvn_hm_get(&g_image_desc_loc, &lk);
+        for (const image_desc_ent *e = head; e; e = e->loc_next) {
+            if (e->t.d.format == t->d.format && (e->t.d.width != t->d.width || e->t.d.height != t->d.height)) { family = 1; break; }
+        }
+        if (family) {
+            for (const image_desc_ent *e = head; e; e = e->loc_next) {
+                const tex_t *other = &e->t;
+                if (other->d.format != t->d.format) continue;
+                MTLTextureDescriptor *od = tex_desc(other, 0); if (!od) continue;
+                if (nocomp) od.allowGPUOptimizedContents = NO;
+                MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:od];
+                if (sz.size > capacity) { capacity = sz.size; largest = od; }
+            }
         }
     }
     os_unfair_lock_unlock(&g_smu);
@@ -19950,23 +19980,31 @@ static _Atomic int g_compact_periods, g_compact_closed, g_compact_bad, g_compact
 static NSString *arch_compact_marker(void) { return [g_arch_dir stringByAppendingPathComponent:@"compacting"]; }
 static NSString *arch_os_build(void) { char b[64] = ""; size_t n = sizeof b; sysctlbyname("kern.osversion", b, &n, NULL, 0); return [NSString stringWithFormat:@"os\t%s\n", b]; }
 static NSString *arch_compact_stamp(void) { return [arch_os_build() stringByAppendingString:@"capture\toriginal-functions-v1\n"]; }
+// The same around Metal's first look at a trimmed copy (arch_trim_file), which it takes in the game's own process: a crash there must not come back at every start
+static NSString *arch_trim_marker(void) { return [g_arch_dir stringByAppendingPathComponent:@"trimming"]; }
+static NSString *arch_trim_stamp(void) { return [arch_os_build() stringByAppendingString:@"trim\tzero-bytes-v1\n"]; }
+static int arch_mark_left(NSString *marker, NSString *stamp) {   // whether a run on this system build, by this method, did not come back
+    NSString *m = [NSString stringWithContentsOfFile:marker encoding:NSUTF8StringEncoding error:nil];
+    if ([m isEqualToString:stamp]) return 1;
+    if (m) unlink(marker.fileSystemRepresentation);   // another system build or method: try once more
+    return 0;
+}
 static int arch_compact_allowed(void) {
-    NSString *m = [NSString stringWithContentsOfFile:arch_compact_marker() encoding:NSUTF8StringEncoding error:nil];
-    if (!m) return 1;
-    if ([m isEqualToString:arch_compact_stamp()]) { MLOG("[RED] pipeline archive: a compaction did not finish on this system build (issue #342): the files are left as they are"); return 0; }
-    unlink(arch_compact_marker().fileSystemRepresentation);   // another system build or capture method: try once more
-    return 1;
+    if (!arch_mark_left(arch_compact_marker(), arch_compact_stamp())) return 1;
+    MLOG("[RED] pipeline archive: a compaction did not finish on this system build (issue #342): the files are left as they are"); return 0;
 }
 // The marker around a compacting period's write (arch_write_file): on 1 writes it, 0 removes it once the write returned. -1: the process is ending (mtl_arch_save), so a write
 // it cuts short is no crash in Metal: this run's marker goes (one a crashed run left stays) and none is written again
-static os_unfair_lock g_mark_lock = OS_UNFAIR_LOCK_INIT; static int g_mark_mine, g_mark_off;
-static void arch_mark(int on) {
+static os_unfair_lock g_mark_lock = OS_UNFAIR_LOCK_INIT; static int g_mark_mine[2], g_mark_off;
+static void arch_mark_at(int trim, int on) {
+    NSString *marker = trim ? arch_trim_marker() : arch_compact_marker();
     os_unfair_lock_lock(&g_mark_lock);
-    if (on > 0 && !g_mark_off) { [arch_compact_stamp() writeToFile:arch_compact_marker() atomically:YES encoding:NSUTF8StringEncoding error:nil]; g_mark_mine = 1; }
-    else if (on <= 0 && g_mark_mine) { unlink(arch_compact_marker().fileSystemRepresentation); g_mark_mine = 0; }
+    if (on > 0 && !g_mark_off) { [trim ? arch_trim_stamp() : arch_compact_stamp() writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil]; g_mark_mine[trim] = 1; }
+    else if (on <= 0 && g_mark_mine[trim]) { unlink(marker.fileSystemRepresentation); g_mark_mine[trim] = 0; }
     if (on < 0) g_mark_off = 1;
     os_unfair_lock_unlock(&g_mark_lock);
 }
+static void arch_mark(int on) { arch_mark_at(0, on); if (on < 0) arch_mark_at(1, on); }
 static dispatch_queue_t g_arch_q; static _Atomic int g_arch_new, g_arch_new_vd, g_arch_sched;   // bases captured and not written yet, those of them with a vertex layout
 // A flush period: a compiler of its own and the serializer it captures into. A compile the archive captures joins the current period (ep_enter) and leaves it when it returns; a
 // flush (arch_flush) hands the compiles after it to a new period and writes the old period's serializer once every compile in it has returned (arch_write), and that serializer is
@@ -19999,10 +20037,11 @@ static _Atomic int g_pkg_unkeyed_lost;
 static int g_arch_pkg_max_retries = ARCH_PKG_MAX_RETRIES;
 static int g_pkg_last_requested, g_pkg_last_published, g_pkg_last_recovered, g_pkg_last_missing_lost, g_pkg_last_missing_died, g_pkg_last_rejected, g_pkg_last_rounds;
 @interface ArchEpoch : NSObject { @public id<MTL4Compiler> comp; id<MTL4PipelineDataSetSerializer> ser; dispatch_group_t busy; _Atomic int active, n, vd, cs, ms, failed, crashed; int compacting; uint64_t deaths;
-    NSMutableData *keys; os_unfair_lock klock; _Atomic int unkeyed; } @end
+    NSMutableData *keys; os_unfair_lock klock; _Atomic int unkeyed; MTL4PipelineDescriptor *probe; } @end
 // n: pipelines captured; vd, cs, ms: those of them that are bases with a vertex layout, compute pipelines, native mesh pipelines; failed: a capture in it failed (arch_cap_failed); crashed: the compiler service died
 // while it was current or under one of its captures (arch_died, arch_capture_try, arch_capture_cs); deaths: service deaths when created (arch_write_file rejects older periods); compacting: it may hold
-// recaptured bases (arch_flush); keys: the index keys of what it captured (arch_key, under klock), unkeyed: it captured a pipeline with no key, so its index is not complete
+// recaptured bases (arch_flush); keys: the index keys of what it captured (arch_key, under klock), unkeyed: it captured a pipeline with no key, so its index is not complete;
+// probe: the first pipeline it captured with a key, which arch_trim_file asks the trimmed file for
 @implementation ArchEpoch @end
 // The archive's index. Each file of the archive gets a list of the pipelines in it beside it (<file>.keys: arch_write_file), and a start reads every list (pso4_init), so a lookup asks
 // the one file that holds the pipeline and a miss asks none. Before, a lookup asked every file in turn, about 0.06 ms each one the pipeline is not in, so each flush's file made every
@@ -20415,9 +20454,10 @@ static id arch_lookup_ex(MTL4PipelineDescriptor *d, int plain, int *from_run, in
         if (!g_comp4) return nil;
         MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new];
         opts.lookupArchives = @[a];
-        id ps = compute ? (id)[g_comp4 newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)d compilerTaskOptions:opts error:nil]
-                        : (id)[g_comp4 newRenderPipelineStateWithDescriptor:d compilerTaskOptions:opts error:nil];
-        if (ps) { atomic_fetch_add_explicit(&g_arch_asks, 1, memory_order_relaxed); arch_used(a); }
+        NSError *e = nil;
+        id ps = compute ? (id)[g_comp4 newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)d compilerTaskOptions:opts error:&e]
+                        : (id)[g_comp4 newRenderPipelineStateWithDescriptor:d compilerTaskOptions:opts error:&e];
+        if (ps) { atomic_fetch_add_explicit(&g_arch_asks, 1, memory_order_relaxed); arch_used(a); } else arch_died(e);
         return ps;
     };
     id<MTL4Archive> named = arch_index_find(d, NULL);
@@ -21202,7 +21242,7 @@ static void arch_at_exit(void);
 static void ep_key(ArchEpoch *ep, MTL4PipelineDescriptor *d) {   // a capture's index key, recorded in its period before the compile leaves it (so the write sees it)
     uint64_t k = arch_key(d);
     if (!k) { atomic_store(&ep->unkeyed, 1); return; }
-    os_unfair_lock_lock(&ep->klock); if (!ep->keys) ep->keys = [NSMutableData data]; [ep->keys appendBytes:&k length:sizeof k]; os_unfair_lock_unlock(&ep->klock);
+    os_unfair_lock_lock(&ep->klock); if (!ep->keys) { ep->keys = [NSMutableData data]; ep->probe = [d copy]; } [ep->keys appendBytes:&k length:sizeof k]; os_unfair_lock_unlock(&ep->klock);
 }
 // The compiler service (MTLCompilerService) died under the compile: Metal's error then names the XPC connection it lost. Its domain is the GPU family's (AGXMetalG14G on an M2)
 // and its code a generic 2, so the text is what tells it apart
@@ -21559,7 +21599,7 @@ static id<MTLComputePipelineState> arch_capture_cs_sparse(MTL4ComputePipelineDes
 typedef id (*ns_read_fn)(id, SEL, NSString *, NSUInteger, NSUInteger, NSError **);
 static _Atomic(ns_read_fn) g_ns_read;
 static id arch_read_mapped(id self, SEL cmd, NSString *path, NSUInteger options, NSUInteger max, NSError **err) {
-    if ((options & NSDataReadingMappedIfSafe) && [path hasSuffix:@".mtl4a"])
+    if ((options & NSDataReadingMappedIfSafe) && ([path hasSuffix:@".mtl4a"] || [path hasSuffix:@".mtl4a.tmp"]))   // .tmp: arch_trim_file's
         options = (options & ~(NSUInteger)NSDataReadingMappedIfSafe) | NSDataReadingMappedAlways;
     ns_read_fn orig = atomic_load_explicit(&g_ns_read, memory_order_acquire);
     return orig(self, cmd, path, options, max, err);
@@ -21903,6 +21943,48 @@ static void arch_finish_epoch(ArchEpoch *ep) {
     if (ep->compacting && atomic_fetch_sub(&g_compact_periods, 1) == 1 && atomic_load(&g_compact_closed)) arch_compact_finish();   // the compaction's last period to be written
     dispatch_group_leave(g_arch_pending);
 }
+// Puts a copy without the shader bitcode (arch_trim: 84% of Ocarina of Time's archive) in place of path, a file the period just published, once the copy has proved itself: it is a sound
+// container, Metal opens it, and it gives probe—a pipeline the period captured—both directly from the MTL4Archive (proving it is in the file without compiling) and through the plain
+// compiler's lookupArchives (proving convertBinaryArchives / MTLBinaryArchive accepts the copy before arch_compat_note trusts it). Any doubt keeps the whole file, which works the same
+// and is only larger, and so does a run cut short here. No capture may go through lookupArchives: over a trimmed file it crashes the process. Called after ser_end: no compile waits for it
+static int g_arch_trim = -1;   // first asked before this run writes a marker of its own
+static int arch_trim_on(void) {   // the Mac only: no iPhone has opened a trimmed file yet (pso_offline.py trim_state has the same condition)
+    if (g_arch_trim < 0) {
+        const char *e = getenv("DM_PSO_ARCH_TRIM"); g_arch_trim = TARGET_OS_OSX && !(e && !strcmp(e, "0"));
+        if (g_arch_trim && arch_mark_left(arch_trim_marker(), arch_trim_stamp())) { g_arch_trim = 0; MLOG("[RED] pipeline archive: a run ended while Metal tried a trimmed copy on this system build: new files keep their shader bitcode"); }
+    }
+    return g_arch_trim;
+}
+static void arch_trim_file(NSString *path, MTL4PipelineDescriptor *probe) {
+    if (!arch_trim_on()) return;
+    NSString *cut = [path.stringByDeletingPathExtension stringByAppendingString:@"-trim.mtl4a.tmp"];   // a name the next start removes when this run is stopped here
+    const char *why = probe ? arch_trim(path.fileSystemRepresentation, cut.fileSystemRepresentation) : "no pipeline to try it with";
+    if (!why) {
+        arch_mark_at(1, 1);
+        id<MTL4Archive> a = arch_open(cut, nil); id<MTLFunction> keep[3] = {nil, nil, nil}; id ps = nil, ps2 = nil;
+        if (a && arch_prep_desc(probe, keep)) {
+            int compute = [probe isKindOfClass:MTL4ComputePipelineDescriptor.class];
+            ps = compute ? (id)[a newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)probe error:nil]
+                         : (id)[a newRenderPipelineStateWithDescriptor:probe error:nil];
+            id<MTL4Compiler> comp = g_arch_warm_comp ?: g_comp4;
+            if (ps && comp) {
+                MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new]; opts.lookupArchives = @[a];
+                NSError *le = nil;
+                plain_compile_begin();
+                ps2 = compute ? (id)[comp newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)probe compilerTaskOptions:opts error:&le]
+                              : (id)[comp newRenderPipelineStateWithDescriptor:probe compilerTaskOptions:opts error:&le];
+                plain_compile_end();
+                if (!ps2) arch_died(le);
+            } else ps2 = ps;
+        }
+        arch_mark_at(1, 0);
+        if (!ps) why = a ? "a pipeline is not found without it" : "Metal does not open the copy";
+        else if (!ps2) why = "lookupArchives did not take a pipeline from the copy";
+        else if (rename(cut.fileSystemRepresentation, path.fileSystemRepresentation)) why = strerror(errno);
+        if (why) unlink(cut.fileSystemRepresentation);
+    }
+    if (why) MLOG("pipeline archive: %s keeps its shader bitcode (%s)", path.lastPathComponent.UTF8String, why);
+}
 static void arch_write_batch(int gate_held) {
     if (!g_arch_batch.count) { if (gate_held) ser_end(); return; }
     NSArray<ArchEpoch *> *batch = [g_arch_batch copy]; [g_arch_batch removeAllObjects];
@@ -21979,6 +22061,7 @@ static void arch_write_batch(int gate_held) {
         arch_pkg_period_done(ep, ok && keyed);
         if (!ok) { MLOG("[RED] pipeline archive: writing %s failed%s%s", path.UTF8String, e ? ": " : "", e ? e.localizedDescription.UTF8String : ""); unlink(tmp.fileSystemRepresentation); if (ep->compacting) g_compact_bad = 1; }
         else {
+            @autoreleasepool { arch_trim_file(path, ep->probe); }
             unsigned long long fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:path error:nil] fileSize];
             if (keyed) arch_compat_note(path.lastPathComponent, fsz);
             wave_bytes += fsz; wave_ok++; wave_n += n;
@@ -27064,10 +27147,7 @@ static int pool_mark_off(void) {
 }
 static int g_tu_manual;   // the tests keep the clock themselves and call tu_pass
 static int tu_mode(void) { static int m = -1; if (m < 0) m = sw_mode("DM_NVN_RT_DEAD", 1); return m; }
-static void tu_tick(void) {   // when a submission begins; DM_NVN_RT_DEAD=0 keeps them all (the stamps go on), ab alternates it with the DM_AB phases
-    if (g_tu_manual) return;
-    static uint64_t t0; uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (!t0) t0 = ns;
-    g_tu_now = (uint32_t)((ns - t0) / 100000000ull) + 1;
+static void tu_tick_step(void) {
     if (g_tu_now - g_tu_last >= 10) {
         if (g_pm_skipped_since_tu && !g_pm_tu_probe_frame && (!g_pm_probe_tu || g_tu_now - g_pm_probe_tu >= 15)) {
             // Run one complete frame with pool read marks enabled if no periodic/warm probe ran in the last 1.5 s (half of TU_IDLE).
@@ -27085,7 +27165,7 @@ static void tu_tick(void) {   // when a submission begins; DM_NVN_RT_DEAD=0 keep
         if (sw_on(tu_mode())) {
             int bp = mp_act_level() ? res_budget_pressure(res_alloc_bytes_total(), g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0) : 0;
             int os_mp = mp_act_level() ? atomic_load_explicit(&g_mp_cur, memory_order_relaxed) : 0;
-            if (bp >= 2 || (mp_act_level() && os_mp >= mp_act_level()))
+            if (bp >= 1 || (mp_act_level() && os_mp >= mp_act_level()))
                 (void)tu_pass_pressure(bp >= 3 || os_mp >= 2);
             else tu_pass();
         }
@@ -27095,6 +27175,12 @@ static void tu_tick(void) {   // when a submission begins; DM_NVN_RT_DEAD=0 keep
             if (own_alias_buf_any()) { os_unfair_lock_lock(&g_smu); own_alias_trim_buf_locked(ALIAS_BUF_IDLE, ALIAS_BUF_IDLE_SUBS, ALIAS_BUF_TRIM); os_unfair_lock_unlock(&g_smu); }
         }
     }
+}
+static void tu_tick(void) {   // when a submission begins; DM_NVN_RT_DEAD=0 keeps them all (the stamps go on), ab alternates it with the DM_AB phases
+    if (g_tu_manual) return;
+    static uint64_t t0; uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (!t0) t0 = ns;
+    g_tu_now = (uint32_t)((ns - t0) / 100000000ull) + 1;
+    tu_tick_step();
 }
 static id<MTLBuffer> dummy_buf(void) { static id<MTLBuffer> b; if (!b) { b = [g_dev newBufferWithLength:64 << 10 options:MTLResourceStorageModeShared]; res_add(b); } return b; }
 static uint64_t dummy_buf_gpu(void) { static uint64_t gpu; if (!gpu) gpu = dummy_buf().gpuAddress; return gpu; }
