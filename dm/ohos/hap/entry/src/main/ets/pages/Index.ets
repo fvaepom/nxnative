@@ -201,6 +201,14 @@ struct Index {
   @State activeEditLabel: string = '';
   @State confirmExit: boolean = false;
   @State exiting: boolean = false;
+  @State kbdVisible: boolean = false;
+  @State kbdTitle: string = '';
+  @State kbdSub: string = '';
+  @State kbdGuide: string = '';
+  @State kbdText: string = '';
+  @State kbdMinChars: number = 0;
+  @State kbdMaxChars: number = 0;
+  private kbdTimer: number = -1;
   @State quickMenuOpen: boolean = false;
   @State reportSheetOpen: boolean = false;
   @State cheatsSheetOpen: boolean = false;
@@ -1030,6 +1038,7 @@ struct Index {
     this.loadAppAudioPrefs();
     this.refreshControllerState();
     this.dumpTimer = setInterval(() => this.pollFrameRequest(), 1000);
+    this.kbdTimer = setInterval(() => this.pollTextInput(), 200);
     try {
       this.padDeviceChangeCb = (ev: inputDevice.DeviceListener) => {
         if (ev.type === 'remove') {
@@ -1049,6 +1058,11 @@ struct Index {
   aboutToDisappear(): void {
     if (this.fpsTimer >= 0) { clearInterval(this.fpsTimer); this.fpsTimer = -1; }
     if (this.dumpTimer >= 0) { clearInterval(this.dumpTimer); this.dumpTimer = -1; }
+    if (this.kbdTimer >= 0) { clearInterval(this.kbdTimer); this.kbdTimer = -1; }
+    if (this.kbdVisible) {
+      this.kbdVisible = false;
+      try { dmhost.submitTextInput(false, ''); } catch (e) {}
+    }
     if (this.idleTimer >= 0) { clearTimeout(this.idleTimer); this.idleTimer = -1; }
     if (this.padDeviceChangeCb !== undefined) {
       try { inputDevice.off('change', this.padDeviceChangeCb); } catch (e) {}
@@ -1062,6 +1076,31 @@ struct Index {
    * file and this page - the one that owns the live game - does the export. The export itself is a
    * worker thread; frames.json in the request's folder marks completion for the PC side.
    */
+  private pollTextInput(): void {
+    if (this.kbdVisible) return;
+    try {
+      const req = dmhost.pollTextInput() as Record<string, Object> | undefined;
+      if (!req) return;
+      this.kbdTitle = (req['title'] as string) || '输入文字';
+      this.kbdSub = (req['sub'] as string) || '';
+      this.kbdGuide = (req['guide'] as string) || '';
+      this.kbdText = (req['initial'] as string) || '';
+      this.kbdMinChars = (req['minChars'] as number) || 0;
+      this.kbdMaxChars = (req['maxChars'] as number) || 0;
+      this.kbdVisible = true;
+    } catch (e) {}
+  }
+
+  private submitTextInput(accepted: boolean): void {
+    if (!this.kbdVisible) return;
+    if (accepted && this.kbdMinChars > 0 && this.kbdText.length < this.kbdMinChars) return;
+    this.kbdVisible = false;
+    try {
+      dmhost.submitTextInput(accepted, this.kbdText);
+    } catch (e) {}
+    this.requestPadFocus();
+  }
+
   private pollFrameRequest(): void {
     const ctx = this.getUIContext().getHostContext();
     const files: string = ctx?.filesDir ?? '';
@@ -2368,6 +2407,85 @@ struct Index {
         inGame: true,
         onClose: () => { this.reportSheetOpen = false; }
       })
+
+      // Native software keyboard modal (nn::swkbd::ShowKeyboard)
+      if (this.kbdVisible) {
+        Stack({ alignContent: Alignment.Center }) {
+          Column()
+            .width('100%')
+            .height('100%')
+            .backgroundColor('rgba(4,6,12,0.74)')
+            .onClick(() => this.submitTextInput(false))
+
+          Column({ space: 14 }) {
+            Text(this.kbdTitle)
+              .fontSize(18)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#FFFFFF')
+              .width('100%')
+              .textAlign(TextAlign.Center)
+
+            if (this.kbdSub.length > 0) {
+              Text(this.kbdSub)
+                .fontSize(Font.caption + 1)
+                .fontColor('rgba(203,213,225,0.78)')
+                .width('100%')
+                .textAlign(TextAlign.Center)
+            }
+
+            TextInput({
+              text: this.kbdText,
+              placeholder: this.kbdGuide.length > 0 ? this.kbdGuide : '请输入内容'
+            })
+              .width('100%')
+              .height(44)
+              .fontSize(16)
+              .fontColor('#FFFFFF')
+              .placeholderColor('rgba(148,163,184,0.7)')
+              .backgroundColor('rgba(255,255,255,0.10)')
+              .borderRadius(10)
+              .maxLength(this.kbdMaxChars > 0 ? this.kbdMaxChars : 64)
+              .enterKeyType(EnterKeyType.Done)
+              .defaultFocus(true)
+              .onChange((val: string) => { this.kbdText = val; })
+              .onSubmit(() => { this.submitTextInput(true); })
+
+            Row({ space: 12 }) {
+              Button('取消')
+                .layoutWeight(1)
+                .height(42)
+                .fontSize(Font.label - 1)
+                .fontColor('#F1F5F9')
+                .backgroundColor('rgba(255,255,255,0.08)')
+                .border({ width: 1, color: 'rgba(255,255,255,0.14)', radius: Radius.full })
+                .borderRadius(Radius.full)
+                .onClick(() => this.submitTextInput(false))
+
+              Button('确认')
+                .layoutWeight(1)
+                .height(42)
+                .fontSize(Font.label - 1)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FFFFFF')
+                .backgroundColor(Semantic.accent)
+                .opacity(this.kbdMinChars > 0 && this.kbdText.length < this.kbdMinChars ? 0.4 : 1.0)
+                .enabled(!(this.kbdMinChars > 0 && this.kbdText.length < this.kbdMinChars))
+                .borderRadius(Radius.full)
+                .onClick(() => this.submitTextInput(true))
+            }
+            .width('100%')
+          }
+          .width(360)
+          .padding(20)
+          .backgroundColor('rgba(15,23,42,0.94)')
+          .border({ width: 1, color: 'rgba(255,255,255,0.14)', radius: 18 })
+          .borderRadius(18)
+          .shadow({ radius: 32, color: 'rgba(0,0,0,0.65)', offsetX: 0, offsetY: 12 })
+        }
+        .width('100%')
+        .height('100%')
+        .zIndex(Z.modal + 10)
+      }
 
       // Safe exit confirmation (returns smoothly to LibraryPage via ExitFlow)
       ConfirmDialog({

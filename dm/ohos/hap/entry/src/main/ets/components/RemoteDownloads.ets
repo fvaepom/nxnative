@@ -12,7 +12,7 @@
 import fs from '@ohos.file.fs';
 import { RemotePack, downloadPack } from '../pages/RemoteLibrary';
 import { readPackHeader, importPack, readStamp, writeStamp, PackInfo, ImportProgress } from '../pages/PackImport';
-import { gamesDir } from '../pages/GameLibrary';
+import { gamesDir, isStartable } from '../pages/GameLibrary';
 
 /** What one pack is doing. Idle covers "not started" and "stopped, resumable" - the same thing to the user. */
 export enum PackState {
@@ -20,6 +20,7 @@ export enum PackState {
   Downloading,
   Importing,
   Installed,
+  InstalledDiff,
   Failed
 }
 
@@ -66,40 +67,65 @@ class Registry {
     }
   }
 
+  /** Classify a server pack against what is currently installed in the sandbox. */
+  private classifyLocal(p: RemotePack): PackState {
+    if (!this.filesDir.length) return PackState.Idle;
+    const dir: string = gamesDir(this.filesDir) + '/' + p.title;
+    const startable: boolean = isStartable(dir);
+    if (!startable) return PackState.Idle;
+    const installedStamp: string = readStamp(dir);
+    if (p.stamp.length > 0 && installedStamp === p.stamp) {
+      return PackState.Installed;
+    }
+    return PackState.InstalledDiff;
+  }
+
   /** Replace the list with what the server holds, keeping the state of any pack already known here. */
   setPacks(packs: RemotePack[]): void {
     const out: PackProgress[] = [];
     for (const p of packs) {
       const known: PackProgress | undefined = this.find(p.title);
+      const localState: PackState = this.classifyLocal(p);
       if (known !== undefined) {
+        const stampChanged: boolean = known.pack.stamp !== p.stamp;
         // the same pack, refreshed: keep its progress and state, update the server's numbers
         known.pack = p;
         if (known.total === 0) known.total = p.bytes;
-        // an update: the server's stamp no longer matches what is installed. Without this the state stayed
-        // Installed and start() returned at once, so the download button did nothing on a new pack (measured).
-        // Reset to Idle so the update downloads; drop any stale .part so a resume cannot mix the old pack's bytes.
-        const installedStamp: string = this.filesDir.length > 0
-          ? readStamp(gamesDir(this.filesDir) + '/' + p.title) : '';
-        if (known.state !== PackState.Downloading && known.state !== PackState.Importing
-          && installedStamp !== p.stamp) {
-          try { fs.unlinkSync(this.tmpPath(p)); } catch (e) { }
-          known.state = PackState.Idle;
-          known.got = 0;
-          known.total = p.bytes;
-          known.speed = 0;
-          known.note = '';
+        if (known.state !== PackState.Downloading && known.state !== PackState.Importing) {
+          if (stampChanged) {
+            try { fs.unlinkSync(this.tmpPath(p)); } catch (e) { }
+          }
+          if (localState === PackState.Installed) {
+            known.state = PackState.Installed;
+            known.got = p.bytes;
+            known.total = p.bytes;
+            known.speed = 0;
+            known.note = 'installed';
+          } else if (localState === PackState.InstalledDiff) {
+            if (known.state !== PackState.Failed) {
+              known.state = PackState.InstalledDiff;
+              known.got = this.partBytes(p);
+              known.total = p.bytes;
+              known.speed = 0;
+              known.note = '';
+            }
+          } else if (known.state !== PackState.Failed) {
+            known.state = PackState.Idle;
+            known.got = this.partBytes(p);
+            known.total = p.bytes;
+            known.speed = 0;
+            known.note = '';
+          }
         }
         out.push(known);
       } else {
-        const installed: boolean = this.filesDir.length > 0
-          && readStamp(gamesDir(this.filesDir) + '/' + p.title) === p.stamp;
         out.push({
           pack: p,
-          state: installed ? PackState.Installed : PackState.Idle,
-          got: installed ? p.bytes : this.partBytes(p),
+          state: localState,
+          got: localState === PackState.Installed ? p.bytes : this.partBytes(p),
           total: p.bytes,
           speed: 0,
-          note: installed ? 'installed' : ''
+          note: localState === PackState.Installed ? 'installed' : ''
         });
       }
     }
@@ -209,7 +235,7 @@ class Registry {
         }
       }
       if (this.cancelled.has(title)) {
-        it.state = PackState.Idle;
+        it.state = this.classifyLocal(it.pack);
         it.note = '';
         this.notify();
         return;
@@ -248,7 +274,7 @@ class Registry {
       it.note = 'installed';
       this.notify();
     } catch (e) {
-      it.state = this.cancelled.has(title) ? PackState.Idle : PackState.Failed;
+      it.state = this.cancelled.has(title) ? this.classifyLocal(it.pack) : PackState.Failed;
       it.note = this.cancelled.has(title) ? '' : (e instanceof Error ? e.message : JSON.stringify(e));
       it.speed = 0;
       this.notify();

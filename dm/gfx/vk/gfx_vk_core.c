@@ -439,6 +439,7 @@ static int dm_zc_on(void) { return !getenv("DM_VK_NO_ZEROCOPY"); }   // Android:
 #endif
 static uint64_t g_cp_live;
 static uint64_t g_gmem_ver = 1;
+static int g_shadow_pools;
 void vk_pool_ensure(vkpool_t *p) {
     if (!p || p->zero_copy || __atomic_load_n(&p->buf, __ATOMIC_ACQUIRE)) return;
     pthread_rwlock_wrlock(&g_pool_mu);
@@ -466,6 +467,7 @@ void vk_pool_ensure(vkpool_t *p) {
         p->stamp0 = p->stamp = nvn_dirty_now();
         p->mem = mem;
         p->shadow = m;
+        __atomic_store_n(&g_shadow_pools, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&p->buf, buf, __ATOMIC_RELEASE);
         __atomic_fetch_add(&g_gmem_ver, 1, __ATOMIC_RELEASE);
         g_cp_live += req.size;
@@ -1094,12 +1096,11 @@ struct vksub {
     uint32_t dp_used[10], dp_sets; int dp_counted; int no_ts;   // what pool dp_cur has given out (vk_alloc_set)
     dfree_t *df; int ndf, capdf;
     post_op *post; int npost, cappost;
-    struct { uint64_t lo, hi; } gw[64]; int ngw;   // GPU writes into pool memory in this submission (sub_gpu_wrote), for pools_copy_back: nearby ones merged, and once full each joins the nearest
+    struct { uint64_t lo, hi; } *gw; int ngw, capgw;   // exact GPU write ranges into pool memory in this submission (sub_gpu_wrote), for pools_copy_back: only overlapping/adjacent ranges merge so untouched gaps never clobber concurrent guest CPU writes
 #if defined(DM_OHOS)
     VkDeviceSize ubd_ring_used;
 #endif
 };
-enum { GW_SUB = 64 };
 static vksub_t g_slot[NSLOT]; static int g_cur = -1; uint64_t g_cmd_gen;   // g_cmd_gen: main command buffers begun (gfx_vk_exec.c bind cache)
 static void pools_copy_back(const struct vksub *s) {
     if (!s->ngw) return;   // the submission wrote nothing the GPU could have changed: the guest's pages already hold the truth (the sync before it copied them out)
@@ -1115,12 +1116,14 @@ static void pools_copy_back(const struct vksub *s) {
         for (int k = 0; k < s->ngw && !touched; k++) if (s->gw[k].lo < p->hi && p->lo < s->gw[k].hi) touched = 1;
         if (!touched) continue;   // this submission wrote nothing here: copying the whole pool back would only move bytes that did not change (a 162 MB pool took seconds)
 #if defined(DM_OHOS)
-        // NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS (0x1) cannot be read by guest CPU; CPU_UNCACHED (0x2) is CPU-write/GPU-read.
-        // Copying them back into guest RAM not only wastes bandwidth reading uncached GPU memory, it also marks the
-        // pages dirty in nvn_dirty and promotes them to hot blocks, causing vk_pools_sync to copy 120+ MB back to GPU every submission.
-        if (!cb_all && (p->flags & (3 | NVN_MEMORY_POOL_FLAGS_VIRTUAL))) {
+        // NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS (0x1) and VIRTUAL cannot be written by guest CPU, so skipping
+        // copy-back avoids wasting bandwidth without risking vk_pools_sync clobbering GPU writes.
+        // CPU_UNCACHED (0x2) CAN be written by guest CPU alongside GPU UpdateUniformBuffer/CopyBufferToBuffer
+        // (e.g. Unity's dynamic UBO pools in Fire Emblem Engage): skipping copy-back lets the next CPU write in
+        // the same 64 KB block overwrite GPU-written UBOs with stale zeros. Clean blocks are protected by cb_stamp.
+        if (!cb_all && (p->flags & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_VIRTUAL))) {
             for (int k = 0; k < s->ngw; k++) { uint64_t lo = s->gw[k].lo > p->lo ? s->gw[k].lo : p->lo, hi = s->gw[k].hi < p->hi ? s->gw[k].hi : p->hi; if (lo < hi) skipped_tot += hi - lo; }
-            if (fl_log < 12) { fl_log++; VKLOG("copy-back: skip pool %#llx+%#llx flags=%#x (CPU_NO_ACCESS/UNCACHED)", (unsigned long long)p->lo, (unsigned long long)(p->hi - p->lo), p->flags); }
+            if (fl_log < 12) { fl_log++; VKLOG("copy-back: skip pool %#llx+%#llx flags=%#x (CPU_NO_ACCESS/VIRTUAL)", (unsigned long long)p->lo, (unsigned long long)(p->hi - p->lo), p->flags); }
             continue;
         }
 #endif
@@ -1794,7 +1797,6 @@ VkDescriptorSet vk_pframe_set_alloc(VkDescriptorSetLayout l, uint64_t *gen_out) 
 // ---------------- submissions: begin, CPU-visible effects, commit ----------------
 static void post(post_op o) { vksub_t *s = cur(); if (s->npost == s->cappost) { s->cappost = s->cappost ? 2 * s->cappost : 64; s->post = realloc(s->post, s->cappost * sizeof *s->post); } s->post[s->npost++] = o; }
 void mtl_init(void) { vk_init(); }
-static int g_shadow_pools;
 void mtl_sub_begin(void) {
     vk_init();
     pthread_mutex_lock(&g_sub_lock);
@@ -1810,7 +1812,7 @@ void mtl_sub_begin(void) {
     // copied pools: what the game wrote before submitting goes into the GPU copy before any part of the submission can reach the GPU (DM_VK_CB_DRAWS sends
     // parts early; synced at the commit, those parts read the copy as the last submission left it), and only once no earlier submission still reads it
     pthread_rwlock_rdlock(&g_pool_mu); int shadow = 0; for (int i = 0; i < g_npool; i++) shadow |= g_pool[i].shadow != NULL; pthread_rwlock_unlock(&g_pool_mu);
-    g_shadow_pools = shadow;
+    __atomic_store_n(&g_shadow_pools, shadow, __ATOMIC_RELEASE);
     if (shadow) { struct timespec sw0, sw1; clock_gettime(CLOCK_MONOTONIC, &sw0); mtl_wait(g_fence, ~0ull);
         clock_gettime(CLOCK_MONOTONIC, &sw1);
         g_subwait_ns += (uint64_t)((sw1.tv_sec - sw0.tv_sec) * 1000000000ll + (sw1.tv_nsec - sw0.tv_nsec)); g_subwait_n++; vk_pools_sync(NULL); }   // (after the completion thread's copy-back of the last submission, not only its GPU work)
@@ -1947,10 +1949,25 @@ typedef struct { uint64_t lo, hi, fence; } gpuw_t; enum { GW_MAX = 1024 };
 static gpuw_t g_gw[GW_MAX]; static int g_ngw; uint64_t g_ubd_racy;
 static void sub_gpu_wrote(uint64_t a, uint64_t n) {   // into the open submission's list (pools_copy_back)
     if (g_cur < 0 || !n) return;
-    vksub_t *s = &g_slot[g_cur]; uint64_t lo = a, hi = a + n, bd = ~0ull; int best = -1;
-    for (int k = 0; k < s->ngw; k++) { uint64_t d = lo > s->gw[k].hi ? lo - s->gw[k].hi : s->gw[k].lo > hi ? s->gw[k].lo - hi : 0; if (d < bd) { bd = d; best = k; } }
-    if (best >= 0 && (bd <= 65536 || s->ngw == GW_SUB)) { if (lo < s->gw[best].lo) s->gw[best].lo = lo; if (hi > s->gw[best].hi) s->gw[best].hi = hi; }
-    else { s->gw[s->ngw].lo = lo; s->gw[s->ngw].hi = hi; s->ngw++; }
+    vksub_t *s = &g_slot[g_cur]; uint64_t lo = a, hi = a + n;
+    // Merge only overlapping or directly adjacent ranges (gap == 0): spanning a gap copies stale p->shadow
+    // bytes back over concurrent guest CPU writes in that gap (e.g. Unity's Hidden/VideoDecode UBO).
+    for (int k = 0; k < s->ngw; ) {
+        if (lo <= s->gw[k].hi && s->gw[k].lo <= hi) {
+            if (s->gw[k].lo < lo) lo = s->gw[k].lo;
+            if (s->gw[k].hi > hi) hi = s->gw[k].hi;
+            s->gw[k] = s->gw[--s->ngw];
+        } else {
+            k++;
+        }
+    }
+    if (s->ngw == s->capgw) {
+        int nc = s->capgw ? s->capgw * 2 : 64;
+        void *nw = realloc(s->gw, (size_t)nc * sizeof *s->gw);
+        if (!nw) return;
+        s->gw = nw; s->capgw = nc;
+    }
+    s->gw[s->ngw].lo = lo; s->gw[s->ngw].hi = hi; s->ngw++;
 }
 void vk_gpu_wrote(uint64_t a, uint64_t n) {
     uint64_t f = g_fence + 1;
@@ -2067,7 +2084,7 @@ static void *completion_main(void *a) {
         // A fence that arrives long after its GPU work did is the driver's wait, not ours: the GPU time of the same frame is in the long-frame line
         { clock_gettime(CLOCK_MONOTONIC, &w1); long ms = (long)((w1.tv_sec - w0.tv_sec) * 1000 + (w1.tv_nsec - w0.tv_nsec) / 1000000);
           static int nlog; if (ms >= 50 && nlog < 30) { nlog++; VKLOG("completion: fence %llu signalled after %ld ms (polling %d)", (unsigned long long)c->fence, ms, vk_pollwait()); } }        struct timespec p0; clock_gettime(CLOCK_MONOTONIC, &p0);
-        if (g_shadow_pools && c->rslot >= 0) pools_copy_back(&g_slot[c->rslot]);
+        if (__atomic_load_n(&g_shadow_pools, __ATOMIC_ACQUIRE) && c->rslot >= 0) pools_copy_back(&g_slot[c->rslot]);
         double w_pool = ms_since_(&p0);
         g_cb_ns += (uint64_t)(w_pool * 1e6); g_cb_n++;
         { double tot = ms_since_(&w0); static int nlog; if (tot >= 50 && nlog < 30) { nlog++; VKLOG("completion: fence %llu total %.1f ms (wait %.1f, pool copy-back %.1f, queries+ops %.1f)",

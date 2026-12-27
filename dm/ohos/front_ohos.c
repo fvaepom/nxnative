@@ -8,6 +8,7 @@
 #include "front.h"
 #include <native_window/external_window.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -79,9 +80,74 @@ int front_screen_max_fps(void) { return 0; }      // not known here; the present
 // display's own rate (fps40_refused).
 int front_screen_capable_fps(void) { return front_screen_max_fps(); }
 void front_screen_match(int fps) { (void)fps; }
-int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, char *out, int out_cap) {
-    (void)title; (void)sub; (void)guide; (void)initial; (void)max_chars; (void)out; (void)out_cap;
-    return -1;   // no native input box yet: the caller (hle_swkbd.c) treats -1 as "cancelled"
+// ---- native software keyboard bridge (hle_swkbd.c <-> ArkTS Index.ets) -----------------------------------------------------------
+static pthread_mutex_t g_kbd_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_kbd_cv = PTHREAD_COND_INITIALIZER;
+static _Atomic int g_kbd_pending;   // 1 = request waiting for UI to pick up (lock-free fast path for poll)
+static int g_kbd_state;             // 0 = idle, 1 = pending UI, 2 = shown by UI, 3 = answered
+static int g_kbd_accepted;
+static int g_kbd_min_chars;
+static int g_kbd_max_chars;
+static char g_kbd_title[256], g_kbd_sub[256], g_kbd_guide[256], g_kbd_initial[256], g_kbd_result[1024];
+
+void dm_thread_native_wait(int entering) __attribute__((weak));
+
+int dm_ohos_kbd_poll(char *title, size_t tcap, char *sub, size_t scap, char *guide, size_t gcap,
+                     char *initial, size_t icap, int *min_chars, int *max_chars) {
+    if (!atomic_load_explicit(&g_kbd_pending, memory_order_acquire)) return 0;
+    pthread_mutex_lock(&g_kbd_mu);
+    if (g_kbd_state != 1) {
+        atomic_store_explicit(&g_kbd_pending, 0, memory_order_release);
+        pthread_mutex_unlock(&g_kbd_mu);
+        return 0;
+    }
+    snprintf(title, tcap, "%s", g_kbd_title);
+    snprintf(sub, scap, "%s", g_kbd_sub);
+    snprintf(guide, gcap, "%s", g_kbd_guide);
+    snprintf(initial, icap, "%s", g_kbd_initial);
+    if (min_chars) *min_chars = g_kbd_min_chars;
+    if (max_chars) *max_chars = g_kbd_max_chars;
+    g_kbd_state = 2;
+    atomic_store_explicit(&g_kbd_pending, 0, memory_order_release);
+    pthread_mutex_unlock(&g_kbd_mu);
+    return 1;
+}
+
+void dm_ohos_kbd_submit(int accepted, const char *text) {
+    pthread_mutex_lock(&g_kbd_mu);
+    if (g_kbd_state == 1 || g_kbd_state == 2) {
+        g_kbd_accepted = accepted ? 1 : 0;
+        snprintf(g_kbd_result, sizeof g_kbd_result, "%s", text ? text : "");
+        g_kbd_state = 3;
+        atomic_store_explicit(&g_kbd_pending, 0, memory_order_release);
+        pthread_cond_broadcast(&g_kbd_cv);
+    }
+    pthread_mutex_unlock(&g_kbd_mu);
+}
+
+int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int min_chars, int max_chars, char *out, int out_cap) {
+    if (!dm_front_window() || !out || out_cap <= 0) return -1;
+    if (dm_thread_native_wait) dm_thread_native_wait(1);
+    pthread_mutex_lock(&g_kbd_mu);
+    while (g_kbd_state != 0) pthread_cond_wait(&g_kbd_cv, &g_kbd_mu);
+    snprintf(g_kbd_title, sizeof g_kbd_title, "%s", title ? title : "");
+    snprintf(g_kbd_sub, sizeof g_kbd_sub, "%s", sub ? sub : "");
+    snprintf(g_kbd_guide, sizeof g_kbd_guide, "%s", guide ? guide : "");
+    snprintf(g_kbd_initial, sizeof g_kbd_initial, "%s", initial ? initial : "");
+    g_kbd_min_chars = min_chars > 0 ? min_chars : 0;
+    g_kbd_max_chars = max_chars > 0 ? max_chars : 0;
+    g_kbd_accepted = 0;
+    g_kbd_result[0] = 0;
+    g_kbd_state = 1;
+    atomic_store_explicit(&g_kbd_pending, 1, memory_order_release);
+    while (g_kbd_state == 1 || g_kbd_state == 2) pthread_cond_wait(&g_kbd_cv, &g_kbd_mu);
+    int ok = g_kbd_accepted;
+    if (ok) snprintf(out, (size_t)out_cap, "%s", g_kbd_result);
+    g_kbd_state = 0;
+    pthread_cond_broadcast(&g_kbd_cv);
+    pthread_mutex_unlock(&g_kbd_mu);
+    if (dm_thread_native_wait) dm_thread_native_wait(0);
+    return ok ? 1 : 0;
 }
 int front_user_select(const front_user *users, int count, int allow_create, int allow_skip) {
     (void)users; (void)count; (void)allow_create; (void)allow_skip;

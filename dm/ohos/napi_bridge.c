@@ -23,6 +23,9 @@ void dm_ohos_game_start(const char *root, const char *save, const char *temp);
 void dm_ohos_prepare_exit(const char *why);
 void dm_ohos_demo_start(void);
 void dm_ohos_demo_stop(void);
+int dm_ohos_kbd_poll(char *title, size_t tcap, char *sub, size_t scap, char *guide, size_t gcap,
+                     char *initial, size_t icap, int *min_chars, int *max_chars);
+void dm_ohos_kbd_submit(int accepted, const char *text);
 // ohos_diag.c: live telemetry, log ring buffer, build info, and on-demand state dump
 napi_value js_get_diag_stats(napi_env env, napi_callback_info info);
 napi_value js_get_recent_logs(napi_env env, napi_callback_info info);
@@ -821,6 +824,40 @@ static napi_value js_tree_size(napi_env env, napi_callback_info info) {
     return promise;
 }
 
+static napi_value js_poll_text_input(napi_env env, napi_callback_info info) {
+    (void)info;
+    char title[256], sub[256], guide[256], initial[256];
+    int min_chars = 0, max_chars = 0;
+    if (!dm_ohos_kbd_poll(title, sizeof title, sub, sizeof sub, guide, sizeof guide, initial, sizeof initial, &min_chars, &max_chars)) {
+        napi_value undef;
+        napi_get_undefined(env, &undef);
+        return undef;
+    }
+    napi_value obj = NULL, v = NULL;
+    napi_create_object(env, &obj);
+    napi_create_string_utf8(env, title, NAPI_AUTO_LENGTH, &v); napi_set_named_property(env, obj, "title", v);
+    napi_create_string_utf8(env, sub, NAPI_AUTO_LENGTH, &v); napi_set_named_property(env, obj, "sub", v);
+    napi_create_string_utf8(env, guide, NAPI_AUTO_LENGTH, &v); napi_set_named_property(env, obj, "guide", v);
+    napi_create_string_utf8(env, initial, NAPI_AUTO_LENGTH, &v); napi_set_named_property(env, obj, "initial", v);
+    napi_create_int32(env, min_chars, &v); napi_set_named_property(env, obj, "minChars", v);
+    napi_create_int32(env, max_chars, &v); napi_set_named_property(env, obj, "maxChars", v);
+    return obj;
+}
+
+static napi_value js_submit_text_input(napi_env env, napi_callback_info info) {
+    napi_value argv[2] = {0};
+    size_t argc = 2;
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    bool accepted = false;
+    char text[1024] = {0};
+    if (argc >= 1 && argv[0]) napi_get_value_bool(env, argv[0], &accepted);
+    if (argc >= 2 && argv[1]) arg_str(env, argv[1], text, sizeof text);
+    dm_ohos_kbd_submit(accepted ? 1 : 0, text);
+    napi_value undef;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
 EXTERN_C_START
 static napi_value dmhost_init(napi_env env, napi_value exports) {
     struct { const char *name; napi_callback fn; } fns[] = {
@@ -837,6 +874,7 @@ static napi_value dmhost_init(napi_env env, napi_value exports) {
         {"getCheatsState", js_get_cheats_state}, {"toggleCheat", js_toggle_cheat},
         {"setCheatsMaster", js_set_cheats_master}, {"reloadCheats", js_reload_cheats},
         {"restoreCheatsSafe", js_restore_cheats_safe}, {"setCheatValue", js_set_cheat_value},
+        {"pollTextInput", js_poll_text_input}, {"submitTextInput", js_submit_text_input},
     };
     for (size_t i = 0; i < sizeof fns / sizeof fns[0]; i++) {
         napi_value fn = NULL;

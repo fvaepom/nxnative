@@ -346,7 +346,9 @@ export struct RemotePacksSection {
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                       Text(r.state === PackState.Failed
                         ? ('失败：' + r.note)
-                        : sizeLabel(r.pack.bytes))
+                        : (r.state === PackState.InstalledDiff
+                          ? `${sizeLabel(r.pack.bytes)} · 已安装（指纹不同）`
+                          : sizeLabel(r.pack.bytes)))
                         .fontSize(Font.caption)
                         .fontColor(r.state === PackState.Failed ? Semantic.dangerHover : TextToken.tertiary)
                         .maxLines(1)
@@ -378,6 +380,29 @@ export struct RemotePacksSection {
                         .backgroundColor('rgba(16,185,129,0.14)')
                         .border({ width: 1, color: 'rgba(52,211,153,0.32)', radius: Radius.full })
                         .borderRadius(Radius.full)
+                    } else if (r.state === PackState.InstalledDiff) {
+                      Row({ space: Space.s2 }) {
+                        Text('✓ 已安装')
+                          .fontSize(Font.caption)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(Semantic.success)
+                          .padding({ left: Space.s3, right: Space.s3, top: 6, bottom: 6 })
+                          .backgroundColor('rgba(16,185,129,0.14)')
+                          .border({ width: 1, color: 'rgba(52,211,153,0.32)', radius: Radius.full })
+                          .borderRadius(Radius.full)
+
+                        Button('覆盖更新')
+                          .height(34)
+                          .fontSize(Font.caption)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(TextToken.primary)
+                          .backgroundColor('rgba(255,255,255,0.07)')
+                          .border({ width: 1, color: 'rgba(255,255,255,0.14)', radius: Radius.full })
+                          .borderRadius(Radius.full)
+                          .padding({ left: Space.s3, right: Space.s3 })
+                          .onClick(() => { this.download(r.pack.title); })
+                      }
+                      .alignItems(VerticalAlign.Center)
                     } else {
                       Button(r.state === PackState.Failed ? '重试' : '下载')
                         .height(36)
