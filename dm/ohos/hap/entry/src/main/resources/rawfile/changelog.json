@@ -18,6 +18,7 @@
             "docs,feat: add FE Engage verification & XCDE report, sync upstream febb10b7b",
             "sync(bot): upstream 67b5e6d2 merged, gates green, CI pin moved (daily)",
             "update UPSTREAM_REF to 60b79da0e and fix _NSGetExecutablePath on Linux",
+            "[hap] update embedded changelog.json for v0.8.6",
             "packing/gl: capture supplemental GLSL shaders during provisional GLSLC boot",
             "host/audio: capture opt-in iOS and iPadOS microphone streams (#4424)",
             "packing/nsp: stop before extraction when the selected SDK is older than 27.0",
