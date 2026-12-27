@@ -797,6 +797,12 @@ void dm_thread_register_host(int prio) {
     pthread_setspecific(g_keythr, t);
     guest_thread_init(); guest_thread_set_handle(t->handle);
 }
+// Its last step: closes the handle and exits as the game's threads do, so the slot and the record go back. Does not return
+void dm_thread_exit_host(void) {
+    thr_t *t = cur();
+    g_lock(); unsigned i = t->handle - 0x1000; g_h[i].type = O_FREE; g_h[i].obj = NULL; thr_epoch_bump(); t->closed = 1; g_unlock();
+    thread_exit(t);
+}
 
 static uint64_t g_main_yield_n, g_main_yield_ns;   // Written only by the guest main thread; the diagnostic line reads it on the same thread
 void dm_main_yield_stats(uint64_t *n, uint64_t *ns) { *n = g_main_yield_n; *ns = g_main_yield_ns; }
@@ -1274,13 +1280,13 @@ static void thr_yield(thr_t *me, const uint64_t *regs) {
 // The first time, the period is taken 2 CW_MARGIN shorter: one learned from waits the back-off ended carries their lateness, which is more than CW_MARGIN; the second time in a row
 // the period changed (a game going from 30 to 60) and is learned again, so such a change costs two late waits. A prediction that comes too early (the period got longer) only costs
 // the polls and back-off sleeps until the end, and that wait's end teaches the new period. The loop followed changes once it has not ended a wait for a second while another clock
-// wait runs. Three Houses without its old per-build cut (its limiter made to sleep) on the Mac: 59.8-60.0 fps, frame p50 16.67-16.81 ms, 0.09-0.16 W of CPU (with the cut 16.68 ms,
-// 0.11-0.49 W). make -C dm/host/tests GAME=<id> build/t_clockwait checks the cases on a test clock
+// wait runs; until then the other wait backs off from its own start and leaves what is known of the followed one as it is. Three Houses without its old per-build cut (its limiter
+// made to sleep) on the Mac: 59.8-60.0 fps, frame p50 16.67-16.81 ms, 0.09-0.16 W of CPU (with the cut 16.68 ms, 0.11-0.49 W). make -C dm/host/tests build/t_clockwait
+// checks the cases on a test clock
 #define CW_MARGIN 150000   // ns before the predicted end where the sleep stops (sleep_precise ends within 20 µs)
 #define CW_TOL 250000      // two periods within this are the same
 static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict) {
     if (me->cw_run != me->yrun_t0) {   // the run's first clock yield (its second yield: the first follows another SVC)
-        me->cw_run = me->yrun_t0;
         if (sig != me->cw_sig) {
             if (me->cw_sig && now - me->cw_last < 1000000000ull) { yield_for(me, now - me->yrun_t0, 1); return; }   // another clock wait: the followed loop is still in use
             me->cw_sig = sig; me->cw_end = me->cw_per = me->cw_per2 = 0; me->cw_ok = me->cw_pred = me->cw_trip = 0;
@@ -1298,6 +1304,7 @@ static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict) {
             }
             me->cw_end = me->cw_last;
         }
+        me->cw_run = me->yrun_t0;
         me->cw_pred = me->cw_after = 0;
         if (predict && me->cw_ok >= 3) {
             uint64_t per = me->cw_per2 && me->cw_per2 < me->cw_per ? me->cw_per2 : me->cw_per, dl = me->cw_end + per;   // the shorter of the last two periods

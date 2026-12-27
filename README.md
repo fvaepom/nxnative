@@ -24,6 +24,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [DELTARUNE](dm/games/0400303021AAC000/README.md)
 - [Devil May Cry 5](dm/games/0400CA902660C000/README.md)
 - [Donkey Kong Bananza](dm/games/040074A01BF12000/README.md)
+- [Dragon’s Dogma 2: Dark Arisen](dm/games/0400BB80271AE000/README.md) — title, Character Creator, and opening Gaol gameplay tested with the Mac development build
 - [DYNASTY WARRIORS: ORIGINS](dm/games/0400617024E42000/README.md) — opening cutscene and playable village sequence tested with the Mac development build
 - [EA SPORTS FC 26](dm/games/0400C460219B2000/README.md)
 - [EA SPORTS FC 27](dm/games/0400CE0025D42000/README.md) — opening, 3D menus and Kick Off Classic Match tested with the Mac development build
@@ -71,12 +72,14 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Resident Evil 7 Biohazard Gold Edition](dm/games/0400101024F7A000/README.md)
 - [Resident Evil Requiem](dm/games/0400A58024718000/README.md)
 - [Resident Evil Village Gold Edition](dm/games/0400B78024F7E000/README.md)
+- [SnowRunner](dm/games/0400B3E026C64000/README.md) — title, main menu and opening Michigan scene tested with the Mac development build
 - [Sonic Racing: CrossWorlds Nintendo Switch 2 Edition](dm/games/04006E001823C001/README.md) — opening, 3D hub and E-Stadium Grand Prix race tested with the Mac development build
 - [Splatoon Raiders](dm/games/0400380020056000/README.md)
 - [Star Fox](dm/games/0400E88025B1A000/README.md)
 - [Star Wars Outlaws](dm/games/0400FED0215A4000/README.md)
 - [Starsand Island](dm/games/0400C3F0272EE000/README.md)
 - [Stellar Blade Complete Edition](dm/games/0400341027E14000/README.md)
+- [STREET FIGHTER 6](dm/games/040078001CCF6000/README.md) — title, Fighting Ground, and 3D Character Select / Versus entry tested with the Mac development build
 - [Super Mario Bros. Wonder – Nintendo Switch 2 Edition + Meetup in Bellabel Park](dm/games/040015100B514001/README.md)
 - [Super Mario Galaxy 2 – Nintendo Switch 2 Edition](dm/games/0400FD8022DAA000/README.md)
 - [Super Mario Odyssey](dm/games/0400000000010000/README.md)

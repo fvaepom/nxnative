@@ -2053,6 +2053,52 @@ static void test_rg_texture_uploads(void) {
     puts("GL texture uploads: RED/RG expansion, typed components, row length and byte swapping: OK");
 }
 
+// Ask whether the query is ready as a game's wait loop does, with a limit in place of its endless loop: 1 when it became ready
+static int query_poll(GLuint q, unsigned *polls) {
+    const uint64_t end = now_ns() + 5000000000ull;
+    for (*polls = 1;; ++*polls) {
+        GLuint ready = 0;
+        h_glGetQueryObjectuiv(q, GL_QUERY_RESULT_AVAILABLE, &ready);
+        if (ready) return 1;
+        if (now_ns() > end) return 0;
+        usleep(100);
+    }
+}
+// A loop on GL_QUERY_RESULT_AVAILABLE ends without a glFlush (ARB_occlusion_query, issue "Will polling a query without a Flush possibly cause an infinite loop?"), at the price of one
+// commit however many queries and polls there are, and of none for work already submitted. Draws the caller's triangle: one pixel per viewport
+static void test_query_polling(void) {
+    GLuint q[3], result = 0; unsigned polls;
+    h_glGenQueries(3, q);
+    h_glDisable(GL_TEXTURE_2D);
+    h_glClearColor(0, 0, 0, 1); h_glClear(GL_COLOR_BUFFER_BIT);
+    h_glBeginQuery(GL_SAMPLES_PASSED, q[0]);
+    h_glViewport(0, 0, 1, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
+    h_glEndQuery(GL_SAMPLES_PASSED);
+    h_glBeginQuery(GL_ANY_SAMPLES_PASSED, q[1]); h_glDrawArrays(GL_TRIANGLES, 0, 3); h_glEndQuery(GL_ANY_SAMPLES_PASSED);
+    h_glBeginQuery(GL_SAMPLES_PASSED, q[2]); h_glEndQuery(GL_SAMPLES_PASSED);
+    uint64_t serial = g_serial;
+    h_glGetQueryObjectuiv(q[2], GL_QUERY_RESULT_AVAILABLE, &result); assert(result == 1 && g_serial == serial);   // it covered no draw: ready at once
+    int ready = query_poll(q[0], &polls);
+    printf("GL query polled in the frame that draws it: %s after %u polls, %llu commits\n", ready ? "ready" : "NOT READY (gave up after 5 s)", polls, (unsigned long long)(g_serial - serial));
+    assert(ready && query_poll(q[1], &polls) && g_serial == serial + 1);
+    h_glGetQueryObjectuiv(q[0], GL_QUERY_RESULT, &result); assert(result == 1);
+    h_glGetQueryObjectuiv(q[1], GL_QUERY_RESULT, &result); assert(result == 1);
+    h_glGetQueryObjectuiv(q[2], GL_QUERY_RESULT, &result); assert(result == 0 && g_serial == serial + 1);
+
+    // The frame goes on after that commit: the next draw keeps what the framebuffer held
+    h_glBeginQuery(GL_SAMPLES_PASSED, q[0]);
+    h_glViewport(1, 0, 1, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
+    h_glEndQuery(GL_SAMPLES_PASSED);
+    h_glFlush();
+    serial = g_serial;
+    assert(query_poll(q[0], &polls) && g_serial == serial);   // submitted already, as a query of an earlier frame is: no commit
+    uint8_t px[8];
+    h_glReadPixels(0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    assert(px[0] == 255 && px[1] == 0 && px[4] == 255 && px[5] == 0);
+    h_glEnable(GL_TEXTURE_2D);
+    h_glDeleteQueries(3, q); assert(h_glGetError() == GL_NO_ERROR);
+}
+
 static void test_fixed_function(int gpu) {
     const EGLint core[] = {0x3098, 3, 0x30fb, 2, 0x3038};
     const EGLint compat[] = {0x3098, 3, 0x30fb, 2, 0x30fd, 2, 0x3038};
@@ -2135,6 +2181,7 @@ static void test_fixed_function(int gpu) {
         h_glGetQueryObjectuiv(q, GL_QUERY_RESULT, &result); assert(result == 40);
         h_glGetQueryObjectuiv(q, GL_QUERY_RESULT_AVAILABLE, &result); assert(result == 1);
         h_glDeleteQueries(1, &q);
+        test_query_polling();
 
         h_glClearColor(0, 0, 1, 1); h_glClear(GL_COLOR_BUFFER_BIT);
         h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[1], 0);
@@ -2310,8 +2357,15 @@ static int test_capture_shaders(void) {
                          "void main() { gl_Position = vec4(position.x, position.y * vpFlip, 0.0, 1.0); }";
     const GLchar *frag = "#version 120\nuniform vec4 color;\nvoid main() { gl_FragColor = color; }";
     const GLchar *invalid = "#version 120\nuniform float guess;\nvoid main() { invalid; }";
+    const GLchar *empty = "";
     GLuint vs = h_glCreateShader(GL_VERTEX_SHADER), fs = h_glCreateShader(GL_FRAGMENT_SHADER), pr = h_glCreateProgram();
     GLint status;
+    // Empty GLSL source cannot translate and must not write a 0-byte capture file.
+    h_glShaderSource(fs, 1, &empty, NULL); h_glCompileShader(fs);
+    h_glGetShaderiv(fs, GL_COMPILE_STATUS, &status); assert(!status);
+    char empty_path[PATH_MAX];
+    snprintf(empty_path, sizeof empty_path, "%s/e3b0c44298fc1c14.frag", g_capture_dir);
+    assert(access(empty_path, F_OK) != 0);
     h_glShaderSource(vs, 1, &invalid, NULL); h_glCompileShader(vs); h_glAttachShader(pr, vs); h_glLinkProgram(pr);
     h_glGetShaderiv(vs, GL_COMPILE_STATUS, &status); assert(!status);
     h_glGetProgramiv(pr, GL_LINK_STATUS, &status); assert(!status);

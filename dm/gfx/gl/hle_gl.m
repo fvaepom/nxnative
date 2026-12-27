@@ -2289,7 +2289,13 @@ GLB(glQueryCounter, void, GLuint name, GLenum target) {
 static int query_result(GLuint name, GLenum p, uint64_t *v) {
     gl_query_t *q = query_of(name);
     if (!q || !q->target || query_active(q)) { gl_error(GL_INVALID_OPERATION); return 0; }
-    if (p == GL_QUERY_RESULT_AVAILABLE) { *v = q->serial <= atomic_load(&g_done); return 1; }
+    if (p == GL_QUERY_RESULT_AVAILABLE) {
+        *v = q->serial <= atomic_load(&g_done);
+        // Its passes are still being recorded: submit them, as ARB_occlusion_query asks of the first poll of a result that is not ready, so that a loop on this ends without a glFlush.
+        // Later polls, and those of an earlier frame's query, find the work submitted and cost no commit
+        if (q->serial == g_serial) { dm_gfx_enter(); cb_commit(); dm_gfx_leave(); }
+        return 1;
+    }
     if (p != GL_QUERY_RESULT) { gl_error(GL_INVALID_ENUM); return 0; }
     if (q->target == GL_TIMESTAMP) {
         if (q->timestamp) {
@@ -4399,6 +4405,7 @@ static void sh_compile_capture(shader_t *s, const char *stage, const char *sourc
 #endif
 
 static void sh_capture(shader_t *s) {
+    if (!s->len) return;   // 0 bytes of GLSL cannot translate (gl_shaders.py)
     const char *stage = s->type == GL_VERTEX_SHADER ? "vert" : "frag";
     char path[PATH_MAX], temp[sizeof path + 32];
     if (snprintf(path, sizeof path, "%s/%s.%s", g_capture_dir, s->key, stage) >= (int)sizeof path) {

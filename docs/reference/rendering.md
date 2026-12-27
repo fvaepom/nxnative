@@ -1416,6 +1416,25 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `t_image_alias` (`bindless_image_pool_decompress` and `bindless_image_pool_decompress_ounce`: 1,424 checks, 0 failed) verifies pixel preservation, exposure of all siblings in `img_pool_elem`, child-view continuity, and fresh uncompressed creation under `g_ipool_rw_walk`.
 - **Found on:** [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](../../dm/games/040012F028BC2000/README.md#found-on-this-game): deferred lighting compute shader `9d12b8f75054a4a2_b` writes the `RGBA16Float` lighting target (`ser=3567` and its DRS siblings, registered without `NVN_TEXTURE_FLAGS_IMAGE`) through `NVN_RB_IMGP`. With the fix, 0 of 25 sampled Kaer Morhen frames across DRS changes were dark (mean luminance 95.3–95.6) vs 2 dark frames (luminance ~10) before.
 
+### Unread and fullscreen-triangle attachment load elision
+
+- **Symptom:** render passes load large colour or depth/stencil attachments (`@rt_load_mb`, `@pass_full_rw`) that the pass either never reads/writes or completely overwrites with an opaque fullscreen triangle on its first draw; draws whose vertex shader is absent also land waiting lazy clears and open empty load-only passes.
+- **Cause:** NVN render passes have no explicit load action, so `rp_begin_ex_` defaulted every uncleared bound attachment to `MTLLoadActionLoad`. Two common cases wasted Apple GPU tile-load bandwidth: (1) a depth/stencil or colour attachment bound alongside another target is never tested or written by any draw in the pass (e.g. a post-processing pass leaving the scene depth target bound with depth/stencil test disabled); (2) a post-processing or deferred-lighting pass's first draw is a single opaque fullscreen triangle generated from `gl_VertexIndex` that overwrites every pixel and channel of a colour attachment. Separately, `draw_body` opened the render pass and landed waiting clears before checking whether the program even had a vertex shader.
+- **Fix:** general (`dm/gfx/nvn/nvn_mtl.m`, `dm/gfx/tools/dmsh_reflect.py`, `dm/gfx/nvn/nvn_refl.h`, `dm/gfx/nvn/nvn_refl.m`, chain `67e9d44ed5a0`).
+  - `draw_body` skips draws with no vertex shader (when not using mesh/geometry/polygon/wide-line/raster-discard paths) before calling `lc_take` or `rp_begin_ex(0)`.
+  - `pass_unused_load_mask` looks ahead across the pass (up to 128 ops / 32 draws) and switches any attachment proven neither read nor written in the pass from `MTLLoadActionLoad` to `MTLLoadActionDontCare` while keeping `g_sd[k].load = 1` so `sd_finish` pairs it with `MTLStoreActionDontCare` (DRAM untouched, PSO formats unchanged). `fbd_pass_begin` invalidates depth feedback snapshots only on `MTLLoadActionClear`, not `DontCare`.
+  - `fullscreen_tri` in `dmsh_reflect.py` symbolically evaluates straight-line `gl_VertexIndex` vertex shaders to detect deterministic 3-vertex fullscreen triangles covering `[-1, 1]^2` (`fs_tri` bitmask in shader reflection: proven, CCW winding, clip-Z inside `[0, 1]` for GL and `main0_z`). `pass_first_draw_cover_mask` switches a colour attachment's load action to `DontCare` when the first draw is a 3-vertex non-instanced triangle draw using a proven `fs_tri` shader with `baseVertex == 0`, full viewport/scissor, no face culling against its winding, no depth/stencil test or depth clip failure, no blending, full channel write mask, no `discard`/`kill`, and no same-pass feedback or framebuffer-fetch read.
+- **Check:** `test_dmsh_reflect.py` (`test_fullscreen_tri_detects_vertex_id_and_rejects_unsafe_cases`, 39 checks) and `t_unwritten_store` (62 checks, GPU readback verifying unread attachments preserve DRAM under `DontCare`/`DontCare`, opaque fullscreen-triangle first draws take `DontCare`, and blended/scissored/culled draws keep `Load`).
+- **Found on:** [STREET FIGHTER 6](../../dm/games/040078001CCF6000/README.md#found-on-this-game) (Fighting Ground 1080p: `@rt_load_mb` p50 `431.25 → 182.26 MB/frame`, −57.7%; `@pass_full_rw` `68 → 20`, −70.6%; `@passes` `86 → 82`); also reduced `@rt_load_mb` on [Fast Fusion](../../dm/games/040041E0212AE000/README.md) (`384.1 → 369.9 MB`) and [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) (`337.7 → 313.8 MB`).
+
+### Exact sparse virtual-pool backing overlap and O(log M) interval table
+
+- **Symptom:** `nvn_sparse_backing_span` takes ~9% of replay-thread CPU walking 4 KiB pages on large virtual-pool ranges, and lazy clears (`lc_tex_hits_range`) or render-target alias checks (`tex_storage_overlap`) conservatively force unnecessary pass splits and clear landings whenever two textures sit in virtual memory pools even when their physical backing is disjoint.
+- **Cause:** `struct vpool` stored virtual-to-physical mappings only as a flat 4 KiB page table (`vpt`), so checking a multi-megabyte range walked every 4 KiB page linearly. Meanwhile `tex_storage_overlap` and `lc_tex_hits_range` treated any two virtual-pool textures as overlapping without checking physical backing.
+- **Fix:** general (`dm/gfx/nvn/hle_nvn.c`, `dm/gfx/nvn/nvn_obj.h`, `dm/gfx/nvn/nvn_mtl.m`). Maintain a sorted, coalesced virtual→physical interval array `v->maps[]` inside `struct vpool` (updated in `vpt_set`, freed in `vpool_drop`). Replace the 4 KiB page walk in `nvn_sparse_backing_span` with an O(log M) binary search over `v->maps[]` and `vshadow_first`. Add `nvn_sparse_ranges_overlap(a, na, b, nb)` using `vpool_collect_phys_locked` over `v->maps[]` plus a 128-entry thread-local cache invalidated by `_Atomic uint64_t g_vp_overlap_gen` on any virtual-pool mapping/shadow/lifetime mutation, and wire it into `tex_storage_overlap` and `lc_tex_hits_range`.
+- **Check:** `t_sparse_copy` (134 checks: unmapped virtual pools, disjoint mapped pools, shared physical backing, physical-vs-virtual backing, and cache invalidation after unmap) and `t_lazy_clear_order` (153 checks).
+- **Found on:** [STREET FIGHTER 6](../../dm/games/040078001CCF6000/README.md#found-on-this-game) (RE Engine places render targets in a sparse virtual pool: waiting lazy clears taken rose `0 → 300` per 300 frames, `@passes` dropped `86 → 82`, and eliminating the 4 KiB page walk contributed to `@sub_instr` p50 falling `13.38M → 11.08M`, −17.2%).
+
 ## Blend, depth and stencil
 
 ### Ten attachment records for eight colors and depth-stencil
@@ -2695,6 +2714,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `t_draw_upload` replays a pass that samples a texture, copies over it and samples it again in the same pass, in a later pass, in a later pass behind a cut, and in one behind a cut with a later copy: the first draw shows the old texel, the second and the next submission the new one, and the behind-cut cases need no extra `b2b_cuts`. It also verifies a waiting copy over other memory stays in the ring through an unrelated texture's first upload (no pass ends) and that an ordinary `OP_UPDATE_UB` stays deferred across a cut. Without the fix all four texture cases show the old texel.
 - **Found on:** no game; reported in PR #4460 and reproduced by the test above.
 
+### NVN2 argument-block reuse and slot patching
+
+- **Symptom:** `[cpuprof]` shows `arguments` taking a large fraction of replay-thread CPU on NVN2 games, with `@args_reuse` near 0 and `@args_enc` re-encoding every draw's argument block from scratch across passes and push-constant updates.
+- **Cause:** four independent limits blocked argument-block reuse and incremental slot patching in `nvn_mtl.m`: (1) `NVN_RB_SAMPI` (constant sampler ID baked into shader reflection) was rejected by `args_slot_patchable`; (2) `OP_PUSH_CONST` bumped `g_args_other_gen`, invalidating slot patching even for shaders that do not read push constants; (3) writable `NVN_RB_SBUFQ` (storage buffers carried via push constants) set `sbufp_rw_over = 1`, disabling reuse; and (4) `rp_begin_ex_` unconditionally called `args_dirty_all()`, preventing graphics argument blocks from reusing across render passes even when bindings, arena epoch, and resource state were unchanged.
+- **Fix:** general (`dm/gfx/nvn/nvn_mtl.m`). Accept `NVN_RB_SAMPI` in `args_slot_patchable_build` and `encode_args_patch_slots` (dirty only when its paired `ptex` texture changes, unaffected by `g_samp_gen`). Track push-constant changes in `g_push_gen[2]` and per-shader `ab_uses_push` so `OP_PUSH_CONST` invalidates only shaders that read push constants (`NVN_RB_PUSH`, `NVN_RB_SBUFQ`, `NVN_RB_IMGQ`). Record writable `NVN_RB_SBUFQ` ranges in `ab_sbufu_rw_addr[8]/len[8]` (preserving the 4-slot `SBUFU` cap in `args_cbuf_only`) so `sbw_note` replays on reuse. Remove `args_dirty_all()` from `rp_begin_ex_` and verify arena epoch, `g_ubs_gen`, `ab_gmem_aid`/`ab_cbgen`, `!drv_read[0]`, `!htab`, `!g_res_check_on`, `!g_fb_n`, `!g_fb_rebind`, and `ab_used_sbq`/`ab_hu_dgen` in `ab_block_live` for cross-pass graphics reuse.
+- **Check:** `t_args_gen` (185 checks: `NVN_RB_SAMPI` patchability, `args_uses_push`, `OP_PUSH_CONST` sparing `g_args_other_gen`, and cross-pass `ab_block_live` with/without `drv_read[0]`).
+- **Found on:** [STREET FIGHTER 6](../../dm/games/040078001CCF6000/README.md#found-on-this-game) (Fighting Ground 1080p: `[cpuprof] arguments` `74.03 → 47.74 ms` per 5 s, −35.5%; `@args_enc` `308 → 244`, −20.8%; `@args_reuse` `0 → 14`; `@args_patch` `156 → 206`), [Fast Fusion](../../dm/games/040041E0212AE000/README.md) (`@args_enc` `81 → 53`, −34.6%), and [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) (`@args_enc` `802 → 757`, −5.6%).
+
 ## Conditional rendering and queries
 
 ### Conditional rendering evaluated at replay
@@ -3128,6 +3155,15 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Check:** `check_t_vk_clear_attachments` reads back full and partial typed clears (including `0x80000000` and `0xffffffff`), sRGB, multiple rectangles and subpass attachment slots, mip/array views, MSAA, independent depth/stencil planes, secondary-buffer clears, and draw–clear–draw order with preserved scissor and occlusion counts.
 - **Found on:** investigated for [Minecraft 1.26.62](../../dm/games/0100D71004694000/README.md#attachment-clears). The host defect was reproduced synthetically; no unsupported-clear call or visible Minecraft failure was reproduced in the tested menu-to-world route.
 
+### Vulkan depth resolve lost when a pass is interrupted
+
+- **Symptom:** the single-sampled depth image a multisampled `vkCmdBeginRendering` pass resolves into keeps what it held before, so effects that sample it read an older frame's depth, while the pass's resolved color is right. Under Metal validation: `Store action for depth attachment must be one of MTLStoreActionMultisampleResolve or MTLStoreActionStoreAndMultisampleResolve`.
+- **Cause:** a command inside the pass that needs another kind of Metal encoder ends the pass's render encoder, and the next draw opens a new one. A timestamp is one that Vulkan allows there; the host also takes copies, dispatches and `vkCmdPipelineBarrier2`. The interrupted encoder stored and resolved color, but only stored depth. When no draw followed, no other encoder was opened and nothing resolved the depth.
+- **Fix:** `end_rp` ends an interrupted encoder's depth with a store and resolve too, as it does color. A pass that draws on resolves again at its end, so its last contents are the ones that stay. Only passes with a depth resolve attachment change.
+- **Limits:** a depth resolve over part of the attachment and a stencil resolve are not implemented (`[RED]`).
+- **Check:** `check_t_vk_clear_attachments` (`resolve_after_interruption`) reads back resolved color and depth with a timestamp after the pass's last write, between two writes and in a resumed pass, with `STORE` and `DONT_CARE`.
+- **Found on:** reading the code; no game is known to show it.
+
 ### Vulkan query copies consumed by the GPU
 
 - **Symptom:** a GPU copy after `vkCmdCopyQueryPoolResults` and a transfer barrier reads the old bytes. The CPU reads the new result after the submission completes.
@@ -3220,6 +3256,15 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Fix:** `glFlush` flushes pending clears and commits the open command buffer without waiting (`GLB(glFlush, …)` next to `glFinish` in `dm/gfx/gl/hle_gl.m`), and the calls after it start a new command buffer. `DM_GL_STUBS=1` remains the way to name a missing one, and `DM_GL_MISSES=1` prints every name the loader asked for and the layer does not implement.
 - **Check:** Well Dweller, the same scripted input that crashed at the pause menu: the OPTIONS, GRAPHICS, STATS and PAGES screens open and the game returns to play (`[gl] frame 15300`, 35 draws per frame).
 - **Found on:** [Well Dweller](../../dm/games/0100217023F6C000/README.md).
+
+### A loop on `GL_QUERY_RESULT_AVAILABLE` without a `glFlush`
+
+- **Symptom:** an OpenGL game hangs in the frame that draws an occlusion query while it asks for `GL_QUERY_RESULT_AVAILABLE` again and again: the answer stays 0, and no `[RED]` line appears.
+- **Cause:** the host only compared the query's command buffer with the last completed one. That command buffer was still being recorded, and nothing in the loop submitted it. `ARB_occlusion_query` says the application needs no flush here: the first poll of a result that is not ready flushes, so that a loop ends in finite time.
+- **Fix:** the poll that finds the query in the open command buffer answers 0 and submits it (`query_result` in `dm/gfx/gl/hle_gl.m`). That is one commit, whatever the number of queries in it and of polls after it, and it ends the open render pass, as `glFlush` does. A query of an earlier frame is submitted already and costs nothing.
+- **Not changed:** `glGetSynciv(GL_SYNC_STATUS)`, and `glClientWaitSync` with a zero timeout and no `GL_SYNC_FLUSH_COMMANDS_BIT`, do not submit the fence's command buffer: `ARB_sync` leaves that flush to the application.
+- **Check:** `test_query_polling` in `t_gl_imports` (its GPU run) polls with a limit of 5 s, and counts the commits.
+- **Found on:** reading the code; no game is known to do this.
 
 ### Direct GL imports use the same implementations as the loader
 
