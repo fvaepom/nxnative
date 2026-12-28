@@ -134,14 +134,15 @@ const vkfmt_t *vk_fmt(int f) {
                 if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) o->vk = VK_FORMAT_D24_UNORM_S8_UINT;
             }
 #if defined(DM_OHOS)
-            // Maleoon (vendor 0x19e5) advertises D32_SFLOAT_S8_UINT (0x36) and on Maleoon 935 (device 0x20021000)
-            // also X8_D24 (0x33) / D32_SFLOAT (0x34) as depth-stencil attachments, yet vkCreateGraphicsPipelines
-            // fails (-1) with them. Downgrade to D24_UNORM_S8_UINT when supported (DM_VK_FORCE_D24S8=0 disables).
+            // Maleoon 935 (vendor 0x19e5, device 0x20021000) advertises X8_D24 (0x33), D32_SFLOAT (0x34), and
+            // D32_SFLOAT_S8_UINT (0x36) as depth-stencil attachments, yet vkCreateGraphicsPipelines fails (-1) with
+            // them. Downgrade to D24_UNORM_S8_UINT only on Maleoon 935 (or when DM_VK_FORCE_D24S8=1), keeping native
+            // D32_SFLOAT[_S8_UINT] reversed-Z precision on Maleoon 910 (DM_VK_FORCE_D24S8=0 disables).
             if (V.props.vendorID == 0x19e5u && (f == 0x33 || f == 0x34 || f == 0x36)) {
                 const char *e = getenv("DM_VK_FORCE_D24S8");
                 int allow = !(e && !atoi(e));
-                int force_all = (e && atoi(e) > 0) || V.props.deviceID == 0x20021000u;
-                if (allow && (f == 0x36 || force_all)) {
+                int force_d24s8 = (e && atoi(e) > 0) || V.props.deviceID == 0x20021000u;
+                if (allow && force_d24s8) {
                     VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(V.pd, VK_FORMAT_D24_UNORM_S8_UINT, &fp);
                     if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
                         VKLOG("Maleoon depth format %#x (VkFormat %d) -> VK_FORMAT_D24_UNORM_S8_UINT", f, o->vk);
@@ -189,13 +190,39 @@ typedef struct { uint64_t pool; int64_t off; nvn_texdesc d; } akey;
 static nvn_hmap g_by_key = {.klen = sizeof(akey)};     // akey → vkimg_t*
 static nvn_hmap g_by_serial = {.klen = sizeof(uint64_t)};  // serial → vkimg_t* (images with no storage key: no pool memory)
 static pthread_mutex_t g_img_mu = PTHREAD_MUTEX_INITIALIZER;
-// The sRGB / UNORM twin of a format (the one reinterpretation games make of uncompressed colour targets), VK_FORMAT_UNDEFINED when it has none
+// The sRGB / UNORM twin of a format (uncompressed colour targets, BC1/2/3/7, and ASTC LDR/sRGB pairs), VK_FORMAT_UNDEFINED when it has none.
 static VkFormat srgb_twin(VkFormat f) {
+    if (f >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK) {
+        int off = (int)f - (int)VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+        return (VkFormat)((int)VK_FORMAT_ASTC_4x4_UNORM_BLOCK + (off ^ 1));
+    }
     switch (f) {
     case VK_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_SRGB; case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
     case VK_FORMAT_B8G8R8A8_UNORM: return VK_FORMAT_B8G8R8A8_SRGB; case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
     case VK_FORMAT_A8B8G8R8_UNORM_PACK32: return VK_FORMAT_A8B8G8R8_SRGB_PACK32; case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+    case VK_FORMAT_BC1_RGB_UNORM_BLOCK: return VK_FORMAT_BC1_RGB_SRGB_BLOCK; case VK_FORMAT_BC1_RGB_SRGB_BLOCK: return VK_FORMAT_BC1_RGB_UNORM_BLOCK;
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: return VK_FORMAT_BC1_RGBA_SRGB_BLOCK; case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+    case VK_FORMAT_BC2_UNORM_BLOCK: return VK_FORMAT_BC2_SRGB_BLOCK; case VK_FORMAT_BC2_SRGB_BLOCK: return VK_FORMAT_BC2_UNORM_BLOCK;
+    case VK_FORMAT_BC3_UNORM_BLOCK: return VK_FORMAT_BC3_SRGB_BLOCK; case VK_FORMAT_BC3_SRGB_BLOCK: return VK_FORMAT_BC3_UNORM_BLOCK;
+    case VK_FORMAT_BC7_UNORM_BLOCK: return VK_FORMAT_BC7_SRGB_BLOCK; case VK_FORMAT_BC7_SRGB_BLOCK: return VK_FORMAT_BC7_UNORM_BLOCK;
     default: return VK_FORMAT_UNDEFINED;
+    }
+}
+// Canonicalize NVN sRGB formats to their linear twin for storage-key sharing (upstream 8106f7268):
+// both uncompressed (RGBA8/RGBX8/BGRA8/BGRX8) and compressed (BC1/2/3/7 + 14 ASTC pairs) share one mutable VkImage.
+static int nvn_srgb_canonical(int fmt) {
+    if (fmt >= 0x87 && fmt <= 0x94) return fmt - 14;   // ASTC 4x4..12x12 sRGB -> UNORM
+    switch (fmt) {
+    case 0x37: return 0x6D;   // RGBX8_SRGB -> RGBX8_UNORM
+    case 0x38: return 0x25;   // RGBA8_SRGB -> RGBA8_UNORM
+    case 0x9B: return 0x99;   // BGRX8_SRGB -> BGRX8_UNORM
+    case 0x9C: return 0x9A;   // BGRA8_SRGB -> BGRA8_UNORM
+    case 0x45: return 0x41;   // BC1_RGB_SRGB -> BC1_RGB_UNORM
+    case 0x46: return 0x42;   // BC1_RGBA_SRGB -> BC1_RGBA_UNORM
+    case 0x47: return 0x43;   // BC2_SRGB -> BC2_UNORM
+    case 0x48: return 0x44;   // BC3_SRGB -> BC3_UNORM
+    case 0x4E: return 0x4D;   // BC7_SRGB -> BC7_UNORM
+    default: return fmt;
     }
 }
 // DM_VK_UBWC (start-up, bits): 1, uncompressed colour images get a format list (their format and its sRGB twin) instead of a free MUTABLE_FORMAT, which Adreno
@@ -385,7 +412,7 @@ extern void nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n);
 // (e.g. BotW's precomputed System/KSys/sky.skybin 256x32x16 3D in-scattering table + 256x64 transmittance + 64x64 irradiance LUTs).
 static int tex_init_fill(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
     if (!t->mem || !t->pool || t->has_layout || !t->L.size) return 0;
-    if (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) return 0;
+    if (t->pool->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) return 0;
     if (t->d.samples > 1 || f->depth || f->stencil) return 0;
     static int flush_fill = -1;
     if (flush_fill < 0) { const char *e = getenv("DM_NVN_FLUSH_FILL"); flush_fill = !e || atoi(e) != 0; }
@@ -603,11 +630,9 @@ static vkimg_t *vk_tex_(const tex_t *t) {
     // IMAGE added; as separate images those were never written, the shadows were total and the stencil's material tags 0, and its lit scene black. IMAGE stays
     // in the key for colour formats (it gives the image storage usage), not for depth and stencil, which cannot be storage images
     k.d.flags &= NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT | (f->depth || f->stencil ? 0 : NVN_TEXTURE_FLAGS_IMAGE);
-    // Uncompressed UNORM / sRGB twins over the same memory share one mutable VkImage; vk_tex_view supplies the requested format view.
-    // Ocarina of Time (Switch 2) presents its swapchain window texture as RGBA8 (0x25) while rendering its final pass through RGBA8_SRGB (0x38).
-    if (k.d.format == 0x38) k.d.format = 0x25;
-    else if (k.d.format == 0x9B) k.d.format = 0x99;
-    else if (k.d.format == 0x9C) k.d.format = 0x9A;
+    // UNORM / sRGB twins (uncompressed RGBA8/RGBX8/BGRA8/BGRX8, BC1/2/3/7, and 14 ASTC pairs) over the same memory share
+    // one mutable VkImage; vk_tex_view supplies the requested format view (prevents stale sRGB copies after GPU writes).
+    k.d.format = nvn_srgb_canonical(k.d.format);
     int keyed = t->pool != NULL;
     pthread_mutex_lock(&g_img_mu);
     vkimg_t *im = keyed ? nvn_hm_get(&g_by_key, &k) : nvn_hm_get(&g_by_serial, &t->serial);
@@ -653,10 +678,12 @@ static vkimg_t *vk_tex_(const tex_t *t) {
 #endif
         }
     } else if (t->mem && lin_copy(im, t, f)) {}
-    else if (t->mem && (packaged_tex(t) || (!im->gpu_w && !(f->depth || f->stencil) && nvn_ft_written(t) && (mtl_tex_cpu_written(t), 1)))) {
+    else if (t->mem && (packaged_tex(t) || (!im->gpu_w && !(f->depth || f->stencil) && !(t->pool && (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) && nvn_ft_written(t) && (mtl_tex_cpu_written(t), 1)))) {
         im->pkg_used = g_tex_frame;
-        if (!im->packaged) { im->packaged = 1; pkg_upload(im, t, f); }
-        else {
+        if (!im->packaged) {
+            // Do not clobber a shared image already populated by GPU work (e.g. CopyBufferToTexture into linear twin before sampling sRGB twin).
+            if (!im->gpu_w) { im->packaged = 1; pkg_upload(im, t, f); }
+        } else {
             uint64_t now = nvn_dirty_now();
             if ((!im->sparse_pkg && !im->pkg_span) || (now != im->pkg_seen && nvn_dirty_since_span(im->pkg_span, t->mem, t->L.size, im->pkg_stamp))) pkg_upload(im, t, f);   // pages written since the upload (or untracked storage)
             im->pkg_seen = now;
@@ -1000,7 +1027,7 @@ VkImageView vk_tex_view(const tex_t *t, const view_t *vw, int dim, int arrayed, 
     } else swz = (VkComponentMapping){0};
     VkFormat fmt = f->vk;
     const vkfmt_t *imf = vk_fmt(im->nvn_format);   // (a BC format decoded on the CPU counts as compressed: its view keeps the decoded image's format)
-    if ((im->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT) || (f->compressed || f->dec) != (imf->compressed || imf->dec) || (f->dec && f->vk != imf->vk) || (f->dec && f->dbpp != imf->dbpp)) fmt = im->fmt;   // depth views and block-size changes keep the image's format
+    if ((im->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT) || (f->compressed || f->dec) != (imf->compressed || imf->dec) || (f->dec && f->vk != imf->vk && f->vk != srgb_twin(imf->vk)) || (f->dec && f->dbpp != imf->dbpp)) fmt = im->fmt;   // depth views and block-size changes keep the image's format
 #if defined(DM_OHOS)
     // Storage image format aliasing (e.g. FFT's uirender.tec reads RGBA8Unorm window texture through an r32ui view):
     // when the shader declares a compatible same-texel-size format on a mutable uncompressed colour image, cast the view.
@@ -1390,11 +1417,9 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
         if (f && !f->dec) {
             akey k; memset(&k, 0, sizeof k); k.pool = (uint64_t)(uintptr_t)t->pool; k.off = t->off; k.d = t->d;
             k.d.flags &= NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT | (f->depth || f->stencil ? 0 : NVN_TEXTURE_FLAGS_IMAGE);
-    // Uncompressed UNORM / sRGB twins over the same memory share one mutable VkImage; vk_tex_view supplies the requested format view.
-    // Ocarina of Time (Switch 2) presents its swapchain window texture as RGBA8 (0x25) while rendering its final pass through RGBA8_SRGB (0x38).
-    if (k.d.format == 0x38) k.d.format = 0x25;
-    else if (k.d.format == 0x9B) k.d.format = 0x99;
-    else if (k.d.format == 0x9C) k.d.format = 0x9A;
+    // UNORM / sRGB twins (uncompressed RGBA8/RGBX8/BGRA8/BGRX8, BC1/2/3/7, and 14 ASTC pairs) over the same memory share
+    // one mutable VkImage; vk_tex_view supplies the requested format view (prevents stale sRGB copies after GPU writes).
+    k.d.format = nvn_srgb_canonical(k.d.format);
             pthread_mutex_lock(&g_img_mu);
             vkimg_t *im = t->pool ? nvn_hm_get(&g_by_key, &k) : nvn_hm_get(&g_by_serial, &t->serial);
             gpu_w = im && im->gpu_w;

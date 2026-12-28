@@ -37,7 +37,17 @@ import { router } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { UpdateRelease, checkForAppUpdate, dismissUpdateVersion, openUpdateLink } from '../common/AppUpdater';
+import {
+  UpdateRelease,
+  ChangelogSection,
+  ChangelogRelease,
+  RELEASES_PAGE_URL,
+  checkForAppUpdate,
+  dismissUpdateVersion,
+  fetchReleaseHistory,
+  normalizeVersion,
+  openUpdateLink
+} from '../common/AppUpdater';
 import { UpdateModal } from '../components/UpdateBanner';
 
 /**
@@ -49,18 +59,6 @@ const PREF_NAME: string = 'pad';
 const PREF_LIBRARY: string = 'library';   // the app-wide store: the remote source (P3.3)
 const PREF_OPACITY: string = 'opacity';
 const PREF_SCALE: string = 'scale';
-
-interface ChangelogSection {
-  key: string;
-  title: string;
-  items: string[];
-}
-
-interface ChangelogRelease {
-  version: string;
-  date: string;
-  sections: ChangelogSection[];
-}
 
 interface ChangelogFile {
   releases: ChangelogRelease[];
@@ -108,6 +106,9 @@ export struct SettingsPage {
   @State localReports: LocalReportEntry[] = [];
   @State changelog: ChangelogRelease[] = [];
   @State changelogOpen: boolean = false;
+  @State changelogLoading: boolean = false;
+  @State changelogError: string = '';
+  @State changelogExpanded: string = '';
   @State connectedPadCount: number = 0;
   @State padFaceLayout: string = 'nintendo';
   @State updateChecking: boolean = false;
@@ -134,6 +135,65 @@ export struct SettingsPage {
     if (this.confirmClear) { this.confirmClear = false; return true; }
     if (this.pendingRestore.length > 0) { this.pendingRestore = ''; return true; }
     return false;
+  }
+
+  private async loadBundledChangelogFallback(ctx: common.UIAbilityContext | undefined): Promise<ChangelogRelease[]> {
+    if (ctx === undefined) return [];
+    try {
+      const raw: Uint8Array = await ctx.resourceManager.getRawFileContent('changelog.json');
+      const jsonText: string = util.TextDecoder.create('utf-8').decodeToString(raw);
+      const parsed = JSON.parse(jsonText) as ChangelogFile;
+      if (parsed && Array.isArray(parsed.releases)) return parsed.releases;
+    } catch (_e) {
+      // Optional offline fallback rawfile
+    }
+    return [];
+  }
+
+  private pickDefaultExpandedRelease(releases: ChangelogRelease[]): string {
+    if (releases.length === 0) return '';
+    const curNorm: string = normalizeVersion(this.buildInfo.versionName);
+    for (let i = 0; i < releases.length; i++) {
+      if (normalizeVersion(releases[i].version) === curNorm) {
+        return releases[i].version;
+      }
+    }
+    return releases[0].version;
+  }
+
+  private openChangelog(forceRefresh: boolean): void {
+    this.changelogOpen = true;
+    if (this.changelogLoading) return;
+    if (!forceRefresh && this.changelog.length > 0 && this.changelogError.length === 0) {
+      if (this.changelogExpanded.length === 0) {
+        this.changelogExpanded = this.pickDefaultExpandedRelease(this.changelog);
+      }
+      return;
+    }
+    this.changelogLoading = true;
+    this.changelogError = '';
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    fetchReleaseHistory(ctx, this.buildInfo.versionName, forceRefresh).then((res) => {
+      this.changelogLoading = false;
+      if (res.ok && res.releases.length > 0) {
+        this.changelog = res.releases;
+        this.changelogExpanded = this.pickDefaultExpandedRelease(res.releases);
+        this.changelogError = '';
+        return;
+      }
+      this.changelogError = res.error.length > 0 ? res.error : '拉取更新日志失败';
+      if (this.changelog.length === 0) {
+        this.loadBundledChangelogFallback(ctx).then((fallback: ChangelogRelease[]) => {
+          if (fallback.length > 0) {
+            this.changelog = fallback;
+            this.changelogExpanded = this.pickDefaultExpandedRelease(fallback);
+          }
+        });
+      }
+    }).catch(() => {
+      this.changelogLoading = false;
+      this.changelogError = '拉取更新日志失败';
+    });
   }
 
   private checkUpdateNow(): void {
@@ -198,14 +258,6 @@ export struct SettingsPage {
       if (typeof relay === 'string' && relay.length) { this.relaySaved = relay; this.relayText = relay; }
       this.buildInfo = getBuildInfo();
       this.localReports = listLocalReports(ctx.filesDir);
-      try {
-        const raw: Uint8Array = await ctx.resourceManager.getRawFileContent('changelog.json');
-        const jsonText: string = util.TextDecoder.create('utf-8').decodeToString(raw);
-        const parsed = JSON.parse(jsonText) as ChangelogFile;
-        if (parsed && Array.isArray(parsed.releases)) this.changelog = parsed.releases;
-      } catch (_e) {
-        // changelog.json optional in dev builds without rawfile
-      }
       const av = lib.getSync('audioVolume', 100) as number;
       const am = lib.getSync('audioMuted', false) as boolean;
       const fv = lib.getSync('fpsVisible', true) as boolean;
@@ -1217,7 +1269,7 @@ export struct SettingsPage {
           }.width('100%').padding({ top: Space.s2, bottom: Space.s2 })
           Row({ space: Space.s3 }) {
             Blank()
-            Button(`更新日志${this.changelog.length > 0 ? ` (${this.changelog[0].version})` : ''}`)
+            Button(`更新日志 (v${this.buildInfo.versionName})`)
               .fontSize(Font.caption + 1)
               .fontColor(TextToken.primary)
               .backgroundColor('rgba(255,255,255,0.08)')
@@ -1226,11 +1278,7 @@ export struct SettingsPage {
               .height(36)
               .padding({ left: Space.s5, right: Space.s5 })
               .onClick(() => {
-                if (this.changelog.length === 0) {
-                  this.showToast('当前安装包未包含更新日志');
-                  return;
-                }
-                this.changelogOpen = true;
+                this.openChangelog(false);
               })
             Button('复制设备与构建信息')
               .fontSize(Font.caption + 1)
@@ -1272,12 +1320,22 @@ export struct SettingsPage {
             .backgroundColor('rgba(0,0,0,0.72)')
             .onClick(() => { this.changelogOpen = false; })
           Column({ space: Space.s3 }) {
-            Row() {
+            Row({ space: Space.s2 }) {
               Text('版本更新日志')
                 .fontSize(Font.title)
                 .fontWeight(FontWeight.Bold)
                 .fontColor('#FFFFFF')
               Blank()
+              Button(this.changelogLoading ? '拉取中…' : '刷新')
+                .fontSize(Font.caption)
+                .fontColor(TextToken.secondary)
+                .backgroundColor('rgba(255,255,255,0.08)')
+                .border({ width: 1, color: 'rgba(255,255,255,0.12)', radius: Radius.full })
+                .borderRadius(Radius.full)
+                .height(34)
+                .padding({ left: Space.s3, right: Space.s3 })
+                .enabled(!this.changelogLoading)
+                .onClick(() => { this.openChangelog(true); })
               Button('✕')
                 .fontSize(Font.label)
                 .fontColor(TextToken.secondary)
@@ -1290,54 +1348,117 @@ export struct SettingsPage {
                 .onClick(() => { this.changelogOpen = false; })
             }
             .width('100%')
-            Scroll() {
-              Column({ space: Space.s3 }) {
-                ForEach(this.changelog, (rel: ChangelogRelease) => {
-                  Column({ space: Space.s2 }) {
-                    Row() {
-                      Text(rel.version)
-                        .fontSize(Font.body)
-                        .fontWeight(FontWeight.Bold)
-                        .fontColor('#FFFFFF')
-                      Blank()
-                      Text(rel.date)
-                        .fontSize(Font.caption)
-                        .fontColor(TextToken.tertiary)
-                        .padding({ left: 8, right: 8, top: 2, bottom: 2 })
-                        .backgroundColor('rgba(255,255,255,0.06)')
-                        .borderRadius(Radius.full)
-                    }
-                    .width('100%')
-                    ForEach(rel.sections, (sec: ChangelogSection) => {
-                      Column({ space: 4 }) {
-                        Text(sec.title)
-                          .fontSize(Font.label)
-                          .fontWeight(FontWeight.Medium)
-                          .fontColor(TextToken.secondary)
-                        ForEach(sec.items, (item: string) => {
-                          Text(`• ${item}`)
-                            .fontSize(Font.caption)
-                            .fontColor('rgba(226,232,240,0.92)')
-                            .lineHeight(18)
-                            .width('100%')
-                            .textAlign(TextAlign.Start)
-                        }, (item: string, idx: number) => `${rel.version}_${sec.key}_${idx}`)
-                      }
-                      .width('100%')
-                      .alignItems(HorizontalAlign.Start)
-                    }, (sec: ChangelogSection) => `${rel.version}_${sec.key}`)
-                  }
-                  .width('100%')
-                  .padding(Space.s4)
-                  .backgroundColor('rgba(255,255,255,0.04)')
-                  .border({ width: 1, color: 'rgba(255,255,255,0.09)', radius: 16 })
-                  .borderRadius(16)
-                }, (rel: ChangelogRelease) => rel.version)
+            if (this.changelogLoading && this.changelog.length === 0) {
+              Column({ space: Space.s2 }) {
+                Text(`正在从 GitHub Release 拉取 v${this.buildInfo.versionName} 更新日志…`)
+                  .fontSize(Font.label)
+                  .fontColor(TextToken.secondary)
               }
               .width('100%')
+              .layoutWeight(1)
+              .justifyContent(FlexAlign.Center)
+            } else if (this.changelog.length === 0) {
+              Column({ space: Space.s3 }) {
+                Text(this.changelogError.length > 0 ? this.changelogError : '暂无更新日志')
+                  .fontSize(Font.label)
+                  .fontColor(TextToken.secondary)
+                Row({ space: Space.s2 }) {
+                  Button('重试')
+                    .fontSize(Font.caption)
+                    .fontColor('#05070B')
+                    .backgroundColor('#F8FAFC')
+                    .borderRadius(Radius.full)
+                    .height(34)
+                    .padding({ left: Space.s4, right: Space.s4 })
+                    .onClick(() => { this.openChangelog(true); })
+                  Button('浏览器查看')
+                    .fontSize(Font.caption)
+                    .fontColor(TextToken.primary)
+                    .backgroundColor('rgba(255,255,255,0.08)')
+                    .borderRadius(Radius.full)
+                    .height(34)
+                    .padding({ left: Space.s4, right: Space.s4 })
+                    .onClick(() => {
+                      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+                      openUpdateLink(ctx, RELEASES_PAGE_URL).then((msg: string) => this.showToast(msg));
+                    })
+                }
+              }
+              .width('100%')
+              .layoutWeight(1)
+              .justifyContent(FlexAlign.Center)
+            } else {
+              if (this.changelogError.length > 0) {
+                Text(`${this.changelogError}（当前显示离线缓存）`)
+                  .fontSize(Font.caption)
+                  .fontColor(TextToken.tertiary)
+                  .width('100%')
+              }
+              Scroll() {
+                Column({ space: Space.s3 }) {
+                  ForEach(this.changelog, (rel: ChangelogRelease) => {
+                    Column({ space: Space.s2 }) {
+                      Row({ space: Space.s2 }) {
+                        Text(this.changelogExpanded === rel.version ? '▾' : '▸')
+                          .fontSize(Font.label)
+                          .fontColor(TextToken.secondary)
+                        Text(rel.version)
+                          .fontSize(Font.body)
+                          .fontWeight(FontWeight.Bold)
+                          .fontColor('#FFFFFF')
+                        if (normalizeVersion(rel.version) === normalizeVersion(this.buildInfo.versionName)) {
+                          Text('当前版本')
+                            .fontSize(Font.caption)
+                            .fontColor('#05070B')
+                            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                            .backgroundColor('#F8FAFC')
+                            .borderRadius(Radius.full)
+                        }
+                        Blank()
+                        Text(rel.date)
+                          .fontSize(Font.caption)
+                          .fontColor(TextToken.tertiary)
+                          .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+                          .backgroundColor('rgba(255,255,255,0.06)')
+                          .borderRadius(Radius.full)
+                      }
+                      .width('100%')
+                      .onClick(() => {
+                        this.changelogExpanded = this.changelogExpanded === rel.version ? '' : rel.version;
+                      })
+                      if (this.changelogExpanded === rel.version) {
+                        ForEach(rel.sections, (sec: ChangelogSection) => {
+                          Column({ space: 4 }) {
+                            Text(sec.title)
+                              .fontSize(Font.label)
+                              .fontWeight(FontWeight.Medium)
+                              .fontColor(TextToken.secondary)
+                            ForEach(sec.items, (item: string) => {
+                              Text(`• ${item}`)
+                                .fontSize(Font.caption)
+                                .fontColor('rgba(226,232,240,0.92)')
+                                .lineHeight(18)
+                                .width('100%')
+                                .textAlign(TextAlign.Start)
+                            }, (item: string, idx: number) => `${rel.version}_${sec.key}_${idx}`)
+                          }
+                          .width('100%')
+                          .alignItems(HorizontalAlign.Start)
+                        }, (sec: ChangelogSection) => `${rel.version}_${sec.key}`)
+                      }
+                    }
+                    .width('100%')
+                    .padding(Space.s4)
+                    .backgroundColor('rgba(255,255,255,0.04)')
+                    .border({ width: 1, color: 'rgba(255,255,255,0.09)', radius: 16 })
+                    .borderRadius(16)
+                  }, (rel: ChangelogRelease) => rel.version)
+                }
+                .width('100%')
+              }
+              .layoutWeight(1)
+              .scrollBar(BarState.Auto)
             }
-            .layoutWeight(1)
-            .scrollBar(BarState.Auto)
           }
           .width('86%')
           .height('80%')

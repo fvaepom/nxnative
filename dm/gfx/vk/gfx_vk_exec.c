@@ -50,6 +50,8 @@ static struct {
     int rt_depth_hidden;   // DM_VK_RT_SUB_DEPTH: [C, D] -> [C] / [C] -> [C, D] continuation; depth stays physically attached, tests/writes disabled
     uint8_t rt_col_hidden; // DM_VK_RT_SUB_DEPTH: bitmask of physically attached color slots logically unbound (wmask forced 0)
 #endif
+    uint8_t dup_prefer;    // preferred attached slots when S.rt_col aliases one subresource at several colour slots (upstream nvn_mtl.m rt_dup_omit)
+    uint8_t dup_omit;      // bitmask of colour slots omitted as exact-subresource duplicates in the open pass
     int tex_base, samp_base;
 } S;
 static p_tf_bind g_tf[4]; static uint64_t g_tf_off[4]; static int g_tf_on, g_tf_in_pass; static uint32_t g_tf_verts;   // transform feedback: buffers, bytes written into each, capture on, a capture in the open pass (xfb_begin), vertices captured since Begin
@@ -277,7 +279,7 @@ void vk_exec_reset(void) {   // a new submission: NVN state does not carry over 
     vk_pframe_set_check();
 #endif
     g_rc_npend = 0; g_rc_skip = 0;
-    S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; g_cb_draws = 0; g_ord_parts = 0; g_psplit_now = 0; P_sp_capture = 0; P_sp_owe = 0; P_nsp = 0; g_set_epoch++; x_read();
+    S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; S.dup_prefer = 0; S.dup_omit = 0; g_cb_draws = 0; g_ord_parts = 0; g_psplit_now = 0; P_sp_capture = 0; P_sp_owe = 0; P_nsp = 0; g_set_epoch++; x_read();
     if (g_memo_prof) { static unsigned submissions; if (++submissions % 300 == 0) memo_prof_report(); }
     if (g_prof_on) { extern uint64_t g_pkg_ns, g_pkg_n; memset(g_prof_ns, 0, sizeof g_prof_ns); g_prof_t0 = tick(); g_prof_pkg0 = g_pkg_ns; g_prof_npkg0 = g_pkg_n; g_prof_pipes0 = g_vkst.pipes_built; }
     { extern volatile int g_vk_samp_log; if (g_vk_samp_log > 0) VKLOG("submission begins (present %llu, thread %d)", (unsigned long long)g_tex_frame, (int)gettid()); }
@@ -752,7 +754,7 @@ void vk_end_pass(void) {
         pass_dump(); if (g_x_tracepass >= 0 && g_sub_pass - 1 == g_x_tracepass) { setenv("DM_VK_TRACE_PASS", "-1", 1); g_x_tracepass = -1; } }
     if (S.pass_open == 1 && g_lin_back && g_pass_draws) lin_back();
     if (S.pass_open == 1) crumb_mark(0);
-    S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; g_tf_in_pass = 0;
+    S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; S.dup_omit = 0; g_tf_in_pass = 0;
 #if defined(DM_OHOS)
     P_nfb = 0;
     S.rt_depth_hidden = 0;
@@ -773,6 +775,63 @@ void vk_end_pass(void) {
 // copies, the submission's end): the deferred uniform updates land first (draws read them through their shadows, so ordinary pass ends keep them)
 void vk_end_pass_land(void) { vk_end_pass(); if (vk_sub_open()) vk_ubd_land(vk_cmd()); }
 static int pass_whole(VkRect2D r) { return !r.offset.x && !r.offset.y && r.extent.width >= S.pass_w && r.extent.height >= S.pass_h; }
+// Upstream nvn_mtl.m rt_dup_omit / rt_dup_next_omit semantics for exact-subresource duplicate colour slots
+// (e.g. BotW G-buffer c1=c2, c3=c4; Tomodachi Life c0=c1 written only through c1).
+static int rt_cur_slot_same(int a, int b) {
+    if (a < 0 || b < 0 || a >= S.rt_n || b >= S.rt_n || !S.rt_has_col[a] || !S.rt_has_col[b]) return 0;
+    if (S.rt_col[a].serial != S.rt_col[b].serial) return 0;
+    uint32_t la = S.rt_has_cview[a] && S.rt_cview[a].set_levels ? S.rt_cview[a].base_level : 0;
+    uint32_t lb = S.rt_has_cview[b] && S.rt_cview[b].set_levels ? S.rt_cview[b].base_level : 0;
+    uint32_t ya = S.rt_has_cview[a] && S.rt_cview[a].set_layers ? S.rt_cview[a].min_layer : 0;
+    uint32_t yb = S.rt_has_cview[b] && S.rt_cview[b].set_layers ? S.rt_cview[b].min_layer : 0;
+    return la == lb && ya == yb;
+}
+static int rt_cur_slot_same_fmt(int a, int b) {
+    if (a < 0 || b < 0 || a >= S.rt_n || b >= S.rt_n || !S.rt_has_col[a] || !S.rt_has_col[b]) return 0;
+    uint32_t fa = S.rt_has_cview[a] && S.rt_cview[a].set_format ? S.rt_cview[a].format : S.rt_col[a].d.format;
+    uint32_t fb = S.rt_has_cview[b] && S.rt_cview[b].set_format ? S.rt_cview[b].format : S.rt_col[b].d.format;
+    return fa == fb;
+}
+static uint8_t rt_cur_dup_omit(uint8_t prefer) {
+    uint8_t omit = 0, seen = 0;
+    for (int i = 0; i < S.rt_n && i < 8; i++) {
+        if (!S.rt_has_col[i] || (seen >> i & 1)) continue;
+        uint8_t grp = (uint8_t)(1u << i);
+        for (int j = i + 1; j < S.rt_n && j < 8; j++) if (rt_cur_slot_same(i, j)) grp |= (uint8_t)(1u << j);
+        seen |= grp;
+        if (grp == (uint8_t)(1u << i)) continue;
+        uint8_t pick = (uint8_t)(grp & prefer);
+        int owner = pick ? __builtin_ctz(pick) : i;
+        omit |= (uint8_t)(grp & ~(1u << owner));
+    }
+    return omit;
+}
+static uint8_t rt_cur_dup_next_omit(uint8_t cur_omit, uint8_t want) {
+    if (!(want & cur_omit)) return cur_omit;
+    uint8_t prefer = 0, seen = 0;
+    for (int i = 0; i < S.rt_n && i < 8; i++) {
+        if (!S.rt_has_col[i] || (seen >> i & 1)) continue;
+        uint8_t grp = (uint8_t)(1u << i);
+        for (int j = i + 1; j < S.rt_n && j < 8; j++) if (rt_cur_slot_same(i, j)) grp |= (uint8_t)(1u << j);
+        seen |= grp;
+        if (grp == (uint8_t)(1u << i)) continue;
+        uint8_t cur_own = (uint8_t)(grp & ~cur_omit);
+        if ((want & cur_own) || !(want & grp)) prefer |= cur_own;
+        else prefer |= (uint8_t)(1u << __builtin_ctz(want & grp));
+    }
+    return rt_cur_dup_omit(prefer);
+}
+static uint8_t rt_draw_write_slots(const vkshader_t *fs) {
+    if (!fs || S.rast_discard) return 0;
+    uint8_t want = 0;
+    for (int i = 0; i < S.rt_n && i < 8; i++) {
+        if (!S.rt_has_col[i]) continue;
+        if (!((S.chmask.mask >> (4 * i)) & 0xf)) continue;
+        if (fs->out_locs && !(fs->out_locs & (1u << i))) continue;
+        want |= (uint8_t)(1u << i);
+    }
+    return want;
+}
 static int begin_pass(void) {
     if (S.pass_open) return 1;
     int psplit = g_psplit_now; g_psplit_now = 0;   // a pass split (prepare_draw): taken before any early return, so the flag never forces a later pass's cut
@@ -784,6 +843,8 @@ static int begin_pass(void) {
     P_nfb = 0;
 #endif
     for (int i = 0; i < 8; i++) P_dup_owner[i] = -1;
+    uint8_t dup_omit = g_x_rtdup == 8 ? rt_cur_dup_omit(S.dup_prefer) : 0;
+    S.dup_omit = 0;
     VkRenderingAttachmentInfo da = {0}, sa = {0};
     uint32_t w = UINT32_MAX, h = UINT32_MAX, layers = UINT32_MAX, samples = 1; int ncol = 0, have = 0, ord = 0;
     for (int i = 0; i < S.rt_n; i++) {
@@ -825,20 +886,43 @@ static int begin_pass(void) {
         // Mode 6/7 (superseded diagnostics): drop dup-image slots like mode 3 and restore the dropped slot's layer by copying the owner's layer after the pass.
         // The copy removes the rectangles but ghosts (the fog shader writes DIFFERENT data per history layer); mode 8 re-renders the slot instead and is the fix.
         if (g_x_rtdup == 6 || g_x_rtdup == 7 || g_x_rtdup == 8) {
-            int owner = -1; for (int j = 0; j < i; j++) if (P_att[j].im == im && ca[j].imageView) { owner = j; break; }
-            if (owner >= 0 && (g_x_rtdup == 6 || im->layers == 2)) {
-                if (g_x_rtdup == 8) {
-                    P_sp_owe = 1; P_sp_slot = i; P_sp_capture = 1; P_nsp = 0;
-                    static int r8; if (r8++ < 8) VKLOG("RT_DUP mode 8: slot %d repeats slot %d's image; dropped, re-rendered in a second pass", i, owner);
+            if (g_x_rtdup == 8 && (dup_omit >> i & 1)) {
+                int owner = -1;
+                for (int j = 0; j < S.rt_n && j < 8; j++)
+                    if (!(dup_omit >> j & 1) && rt_cur_slot_same(i, j)) { owner = j; break; }
+                if (owner >= 0) {
+                    if (rt_cur_slot_same_fmt(i, owner)) P_dup_owner[i] = owner;
+                    S.dup_omit |= (uint8_t)(1u << i);
+                    static int r8d; if (r8d++ < 8) VKLOG("RT_DUP mode 8: slot %d aliases slot %d's exact subresource (fmt %s); UNUSED", i, owner, P_dup_owner[i] >= 0 ? "same" : "diff");
                     continue;
                 }
+            }
+            int owner = -1; for (int j = 0; j < i; j++) if (P_att[j].im == im && ca[j].imageView) { owner = j; break; }
+            if (owner >= 0) {
                 uint32_t sly = S.rt_has_cview[owner] && S.rt_cview[owner].set_layers ? S.rt_cview[owner].min_layer : 0;
                 uint32_t dly = S.rt_has_cview[i] && S.rt_cview[i].set_layers ? S.rt_cview[i].min_layer : 0;
-                if (sly != dly && P_ndupcopy < 8) {
-                    P_dupcopy[P_ndupcopy].im = im; P_dupcopy[P_ndupcopy].src_ly = sly; P_dupcopy[P_ndupcopy].dst_ly = dly; P_dupcopy[P_ndupcopy].w = iw; P_dupcopy[P_ndupcopy].h = ih; P_ndupcopy++;
-                    static int r6; if (r6++ < 8) VKLOG("RT_DUP mode 6: slot %d repeats slot %d's image; layer %u copied from layer %u after the pass", i, owner, dly, sly);
-                } else { static int r6b; if (r6b++ < 8) VKLOG("RT_DUP mode 6: slot %d repeats slot %d's image (same layer %u); UNUSED", i, owner, dly); }
-                continue;
+                uint32_t slv = S.rt_has_cview[owner] && S.rt_cview[owner].set_levels ? S.rt_cview[owner].base_level : 0;
+                uint32_t dlv = S.rt_has_cview[i] && S.rt_cview[i].set_levels ? S.rt_cview[i].base_level : 0;
+                if (g_x_rtdup == 8) {
+                    if (im->layers == 2 && sly != dly) {
+                        P_sp_owe = 1; P_sp_slot = i; P_sp_capture = 1; P_nsp = 0;
+                        static int r8; if (r8++ < 8) VKLOG("RT_DUP mode 8: slot %d repeats slot %d's image; dropped, re-rendered in a second pass", i, owner);
+                        continue;
+                    }
+                    // Fallback for distinct serials backing the same vkimg_t subresource.
+                    if (sly == dly && slv == dlv) {
+                        if (rt_cur_slot_same_fmt(i, owner)) P_dup_owner[i] = owner;
+                        S.dup_omit |= (uint8_t)(1u << i);
+                        static int r8f; if (r8f++ < 8) VKLOG("RT_DUP mode 8: slot %d aliases slot %d's exact image subresource (ly %u lv %u); UNUSED", i, owner, dly, dlv);
+                        continue;
+                    }
+                } else if (g_x_rtdup == 6) {
+                    if (sly != dly && P_ndupcopy < 8) {
+                        P_dupcopy[P_ndupcopy].im = im; P_dupcopy[P_ndupcopy].src_ly = sly; P_dupcopy[P_ndupcopy].dst_ly = dly; P_dupcopy[P_ndupcopy].w = iw; P_dupcopy[P_ndupcopy].h = ih; P_ndupcopy++;
+                        static int r6; if (r6++ < 8) VKLOG("RT_DUP mode 6: slot %d repeats slot %d's image; layer %u copied from layer %u after the pass", i, owner, dly, sly);
+                    } else { static int r6b; if (r6b++ < 8) VKLOG("RT_DUP mode 6: slot %d repeats slot %d's image (same layer %u); UNUSED", i, owner, dly); }
+                    continue;
+                }
             }
         }
         // Mode 4: drop the last colour slot, aliased or not: separates "six attachments corrupt the tile store" from "the alias corrupts it".
@@ -1011,8 +1095,17 @@ static void clear_color(const p_clear_color *c) {
     if (getenv("DM_VK_LOG_CLEAR")) VKLOG("clear: target %d rgba %.4f %.4f %.4f %.4f mask %#x", c->index, c->rgba[0], c->rgba[1], c->rgba[2], c->rgba[3], c->mask);
     if (!begin_pass()) return;
     p_clear_color redirected;
-    if (c->index >= 0 && c->index < 8 && P_dup_owner[c->index] >= 0) {
-        redirected = *c; redirected.index = P_dup_owner[c->index]; c = &redirected;
+    if (c->index >= 0 && c->index < 8) {
+        if (P_dup_owner[c->index] >= 0) {
+            redirected = *c; redirected.index = P_dup_owner[c->index]; c = &redirected;
+        } else if (g_x_rtdup == 8 && (S.dup_omit >> c->index & 1)) {
+            // Omitted duplicate with a different effective format: flush pending clears and reopen with this slot as owner.
+            if (S.pass_open == 2 && P_cleared) (void)pass_commit();
+            vk_end_pass();
+            uint8_t new_omit = rt_cur_dup_next_omit(rt_cur_dup_omit(S.dup_prefer), (uint8_t)(1u << c->index));
+            S.dup_prefer = (uint8_t)~new_omit;
+            if (!begin_pass()) return;
+        }
     }
     if (c->index < 0 || c->index >= S.ncol || S.cfmt[c->index] == VK_FORMAT_UNDEFINED) return;
 #if defined(DM_OHOS)
@@ -2725,6 +2818,20 @@ static int prepare_draw(int prim, int indexed) {
         int vk_cmd_parts_left(void); if (vk_cmd_parts_left() > 0) { { static int n; if (n++ < 3) VKLOG("pass split: pass %d (%ux%u) after %llu draws, depth %d", g_sub_pass - 1, S.pass_w, S.pass_h, (unsigned long long)g_pass_draws, S.dfmt); }
             vk_end_pass(); g_psplit_now = 1; } }
     else if (g_psplit > 0 && S.pass_open == 1 && g_pass_draws == (uint64_t)g_psplit && S.daspect && !g_psplit_depth) { static int n; if (n++ < 3) VKLOG("pass split: pass %d (%ux%u) has depth (format %d): not split", g_sub_pass - 1, S.pass_w, S.pass_h, S.dfmt); }
+    if (g_x_rtdup == 8 && S.rt_n > 1) {
+        uint8_t cur_omit = S.pass_open ? S.dup_omit : rt_cur_dup_omit(S.dup_prefer);
+        if (cur_omit) {
+            uint8_t new_omit = rt_cur_dup_next_omit(cur_omit, rt_draw_write_slots(S.sh[1]));
+            if (new_omit != cur_omit) {
+                if (S.pass_open == 1) vk_end_pass();
+                else if (S.pass_open == 2) {
+                    if (P_cleared) (void)pass_commit();
+                    vk_end_pass();
+                }
+                S.dup_prefer = (uint8_t)~new_omit;
+            }
+        }
+    }
     if (!begin_pass()) { g_vkst.skip_rt++; return 0; }
 #if defined(DM_OHOS)
     fb_check_self_sample();
@@ -2815,8 +2922,11 @@ static int prepare_draw(int prim, int indexed) {
 #if defined(DM_OHOS)
         if (S.rt_col_hidden & (1u << i)) k.wmask[i] = 0;
 #endif
-        if (P_dup_owner[i] >= 0 && S.sh[1] && ((S.chmask.mask >> (4 * i)) & 0xf)) {
-            static int reports; if (reports++ < 16) VKLOG("[RED] RT_DUP mode 2 drops writable slot %u (owner %d), FS %016llx outputs %#x mask %#x", i, P_dup_owner[i], (unsigned long long)S.sh[1]->key, S.sh[1]->out_locs, (S.chmask.mask >> (4 * i)) & 0xf);
+        if (P_dup_owner[i] >= 0 && S.sh[1] && ((S.chmask.mask >> (4 * i)) & 0xf) &&
+            (!S.sh[1]->out_locs || (S.sh[1]->out_locs & (1u << i))) &&
+            ((S.chmask.mask >> (4 * P_dup_owner[i])) & 0xf) &&
+            (!S.sh[1]->out_locs || (S.sh[1]->out_locs & (1u << P_dup_owner[i])))) {
+            static int reports; if (reports++ < 16) VKLOG("[RED] RT_DUP drops writable slot %u simultaneously with owner %d, FS %016llx outputs %#x mask %#x", i, P_dup_owner[i], (unsigned long long)S.sh[1]->key, S.sh[1]->out_locs, (S.chmask.mask >> (4 * i)) & 0xf);
         }
         const vkfmt_t *f = S.rt_has_col[i] ? vk_fmt(S.rt_col[i].d.format) : NULL;
         if (((S.color.blend_en >> i) & 1) && f && !f->is_int) {
@@ -3675,6 +3785,7 @@ static void set_rt(const p_set_rt *r, const uint8_t *next_p) {
     }
 #endif
     vk_end_pass();
+    S.dup_prefer = 0;
     S.rt_n = r->n > 8 ? 8 : r->n;
     for (int i = 0; i < S.rt_n; i++) {
         S.rt_has_col[i] = r->color[i] != NULL && r->color[i]->magic == MAGIC('T', 'E', 'X', 0); if (S.rt_has_col[i]) S.rt_col[i] = *r->color[i];

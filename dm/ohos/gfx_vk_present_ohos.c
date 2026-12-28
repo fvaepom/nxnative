@@ -396,18 +396,22 @@ static void cap_init(void) {
 }
 // A frame's history for this present. Recorded into the present's own command buffer: the timeline copy
 // is read back after that slot's fence is waited (cap_tl_write), the ring copy never leaves the GPU.
-static void cap_record(VkCommandBuffer cb, vkimg_t *im, uint32_t slot) {
+static void cap_record(VkCommandBuffer cb, vkimg_t *im, uint32_t slot, int cx, int cy, int cw, int ch) {
     double now = cap_now_ms();
-    uint32_t sw = im->w, sh = im->h;
-    if (!sw || !sh) return;
+    int sx0 = cx > 0 ? cx : 0, sy0 = cy > 0 ? cy : 0;
+    int sw = cw > 0 ? cw : (int)im->w, sh = ch > 0 ? ch : (int)im->h;
+    if (sx0 + sw > (int)im->w) sw = (int)im->w - sx0;
+    if (sy0 + sh > (int)im->h) sh = (int)im->h - sy0;
+    if (sw <= 0 || sh <= 0) return;
+    int sx1 = sx0 + sw, sy1 = sy0 + sh;
     if (g_cap.tl_hz && g_cap.tl_img[slot] && !g_cap.tl_pend[slot] && now - g_cap.tl_last >= 1000.0 / g_cap.tl_hz) {
         int k = (int)slot;
         barrier(cb, g_cap.tl_img[k], g_cap.tl_ready[k] ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         g_cap.tl_ready[k] = 1;
-        VkImageBlit b = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)sw, (int32_t)sh, 1}},
+        VkImageBlit b = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{sx0, sy0, 0}, {sx1, sy1, 1}},
                          {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {CAP_TL_W, CAP_TL_H, 1}}};
-        if (vk_window_bottom_up()) { b.srcOffsets[0].y = (int32_t)sh; b.srcOffsets[1].y = 0; }
+        if (vk_window_bottom_up()) { b.srcOffsets[0].y = sy1; b.srcOffsets[1].y = sy0; }
         vkCmdBlitImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, g_cap.tl_img[k], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
         barrier(cb, g_cap.tl_img[k], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkBufferImageCopy rc = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {CAP_TL_W, CAP_TL_H, 1}};
@@ -421,9 +425,9 @@ static void cap_record(VkCommandBuffer cb, vkimg_t *im, uint32_t slot) {
             cap_ring_barrier(cb, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             g_cap.ring_ready = 1;
         }
-        VkImageBlit b = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)sw, (int32_t)sh, 1}},
+        VkImageBlit b = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{sx0, sy0, 0}, {sx1, sy1, 1}},
                          {VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1}, {{0, 0, 0}, {CAP_RING_W, CAP_RING_H, 1}}};
-        if (vk_window_bottom_up()) { b.srcOffsets[0].y = (int32_t)sh; b.srcOffsets[1].y = 0; }
+        if (vk_window_bottom_up()) { b.srcOffsets[0].y = sy1; b.srcOffsets[1].y = sy0; }
         vkCmdBlitImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, g_cap.ring_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
         g_cap.ring_present[layer] = ++g_cap.ring_seq; g_cap.ring_ms[layer] = now; g_cap.ring_last = now;
         g_cap.ring_head = (layer + 1) % (uint32_t)g_cap.ring_layers;
@@ -630,7 +634,7 @@ static void record_frame(VkCommandBuffer cb, vkimg_t *im, uint32_t idx, uint32_t
         vkCmdCopyImageToBuffer(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_sb, 1, &rc);
         barrier(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
     }
-    if (g_cap.on) cap_record(cb, im, slot);   // timeline + ring, recorded into this frame's own submit
+    if (g_cap.on) cap_record(cb, im, slot, cx, cy, cw, ch);   // timeline + ring, recorded into this frame's own submit
     barrier(cb, g_simg[idx], xeg ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     if (g_ptq) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_ptq, 2 * slot + 1);
 }
@@ -906,6 +910,24 @@ void mtl_present_wait(uint64_t tk) {   // NVN acquire: the window texture's last
     pthread_mutex_lock(&g_pq_mu);
     while (g_pq_done < tk) pthread_cond_wait(&g_pq_cv, &g_pq_mu);
     pthread_mutex_unlock(&g_pq_mu);
+}
+int mtl_present_wait_timeout(uint64_t tk, uint64_t timeout_ns) {
+    if (!tk) return 1;
+    pthread_mutex_lock(&g_pq_mu);
+    if (g_pq_done >= tk) { pthread_mutex_unlock(&g_pq_mu); return 1; }
+    if (!timeout_ns) { pthread_mutex_unlock(&g_pq_mu); return 0; }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t add_s = timeout_ns / 1000000000ull, add_ns = timeout_ns % 1000000000ull;
+    ts.tv_nsec += (long)add_ns;
+    if (ts.tv_nsec >= 1000000000l) { ts.tv_sec++; ts.tv_nsec -= 1000000000l; }
+    ts.tv_sec += (time_t)(add_s > 86400ull ? 86400ull : add_s);
+    while (g_pq_done < tk) {
+        if (pthread_cond_timedwait(&g_pq_cv, &g_pq_mu, &ts) == ETIMEDOUT) break;
+    }
+    int ready = g_pq_done >= tk;
+    pthread_mutex_unlock(&g_pq_mu);
+    return ready;
 }
 // dm_gfx_suspend (hle_nvn.c): stop admitting display work while the graphics gate is closed, then release the frames
 // already queued without waiting for the GPU. The present thread keeps consuming the queue (so mtl_present_wait
