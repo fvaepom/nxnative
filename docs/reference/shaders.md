@@ -880,9 +880,9 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 ### LZMA-compressed shaders in Alchemy IGA archives
 
 - **Symptom:** the shader split finds only the executable's shaders and the boot captures. The game reports `[RED] shader … is not in the shader map`, and the RomFS contains `IGA\x1a` archives.
-- **Cause:** Alchemy's v13 name table pairs physical and virtual paths. Its shader IGZ members contain standard GLSLC outputs inside LZMA-compressed 32 KiB blocks. Block offsets are sector counts, with a high bit indicating compression. [IGA block layout](https://github.com/FrankHUN88453/CTR-NitroFueled-PC/blob/main/tools/iga.py)
-- **Fix:** `iga.py` indexes the v13 archive, reads the virtual `shaders/` IGZ members by their block tables, and passes the decoded bytes to the existing GLSLC reader. It reads the indexes of other Alchemy archives without inflating their assets.
-- **Found on:** [Crash Team Racing Nitro-Fueled 1.0.15](../../dm/games/0100F9F00C696000/README.md#shaders).
+- **Cause:** Alchemy's name table (IGA versions 12 and 13, one layout) pairs physical and virtual paths. Its shader IGZ members contain standard GLSLC outputs inside LZMA-compressed 32 KiB blocks. Block offsets are sector counts, with a high bit indicating compression. [IGA block layout](https://github.com/FrankHUN88453/CTR-NitroFueled-PC/blob/main/tools/iga.py)
+- **Fix:** `iga.py` indexes the archive, reads the virtual `shaders/` IGZ members by their block tables, and passes the decoded bytes to the existing GLSLC reader. It reads the indexes of other Alchemy archives without inflating their assets.
+- **Found on:** [Crash Team Racing Nitro-Fueled 1.0.15](../../dm/games/0100F9F00C696000/README.md#shaders) (version 13), [Crash Bandicoot N. Sane Trilogy 1.0.0](../../dm/games/0100D1B006744000/README.md#shaders) (version 12).
 
 ### CRI CPK archives with the table of contents at the end
 
@@ -3185,6 +3185,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `ABindlessConstant` reads it as a global load at UR + offset, through the memory pool table the shader walks for raw global memory (`gmem_map`) (`AUldc`, `ALdcBindless`, `AGet`). Chain change.
 - **Found on:** [PRAGMATA](../../dm/games/0400C76024710000/README.md): RE Engine's materials read their constants this way; its 0x36d (TXD with the handle leading the first block) and the plain form of [0x80d](#a-guard-band-cull-in-every-vertex-shader-0x80d) came up in the same shaders.
 
+### Bindless ULDC.64 overwrites its own handle
+
+- **Symptom:** The first texture in a pair appears, but the second samples a fallback texture. A shader using the same buffer for both words may acquire an extra raw memory binding.
+- **Cause:** Ampere permits the destination of `ULDC.64 URd, cx[URa][offset]` to overlap the buffer handle in `URa:URa+1`. `AUldc` wrote the first result to `URd` before `ABindlessConstant` computed the address at `offset + 4`. When `URd` was either half of the handle, the second address included the first result.
+- **Fix:** Emit both loads before writing either uniform register. Keep the single-word and subword paths and discard writes to the uniform zero register.
+- **Found on:** [Resident Evil 4](../../dm/games/0400569027BF4000/README.md#shaders).
+
 ### A handle pair ORed sampler word first
 
 - **Symptom:** `reflection conversion failed: B binding fp_t_cb2_170 has no resolved slot number` at load (the draw is skipped), the build summary counting the binding under *slot was not decoded*; or, once the read's other inputs are known, `Failed to find handle source for bindless access of type "texture2D"` and the read answers 0. `DMSH_BINDLESS_TRACE=1` on a `dmsh_xlate` job prints what a refused handle is made of.
@@ -3897,6 +3904,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `ASured` validates only the unsupported or reserved `SURED` fields (`59..60`, unused `Rc` `64..71` on bound `0x59f`, `.BA` bit `72`, bit `76`, predicate destination `81..83`, high bits `90..95` above the 3-bit reduction op `87..89`, and `size` outside `U32`/`S32`/`U64`), ignoring memory scope/order (`77..80`) and cache eviction priority (`84..86`) on Metal's unified-memory atomics as `SUATOM`, `SULD`, `SUST`, `ATOMG` and `RED` already do.
 - **Found on:** [Pokémon Scarlet – Nintendo Switch 2 Edition](../../dm/games/0400A3D008C5C000/README.md): pixel shader `3f474981ab7d7c14` (`special/imgui.trsha`, v4.0.0), diagnosed in [PR #3955](https://github.com/seedds/nxnative/pull/3955).
 - **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_ampere_mem.py Sured` translates Scarlet's `.STRONG.SYS` instruction (`atomic_fetch_max` on `texture2d`), `.WEAK`, `.STRONG.CTA` and non-`Normal` eviction priorities, while refusing predicate output (`81..83`), `.BA` (`bit 72`) and op bit `90`.
+
+### Coherent global loads and stores (LDG / STG .STRONG.GPU / .STRONG.SYS)
+
+- **Symptom:** on Apple M1 / M2 (`Apple7` / `Apple8`, where per-core L1 data caches are not hardware-coherent across GPU cores for plain `device` accesses), persistent compute kernels that synchronize cross-threadgroup work queues (such as UE5 Nanite's `PersistentNodeAndClusterCull`, `1536×1×1` dispatches of `64×1×1` threads) hit `[RED] loop cap hit` (`10–20 s` GPU frames, Metal command-buffer timeout / exit 70) once 3D geometry loads.
+- **Cause:** `ALdg` and `AStg` (`InstEmitAmpereMem.cs`) ignored Ampere SM80+ memory scope/order bits `77..80` (`0x7` = `.STRONG.GPU`, `0xa` = `.STRONG.SYS`, Mesa NAK `sm70_encode.rs` `set_mem_order`), so storage buffers accessed through globally coherent loads or stores were emitted without SPIR-V `Decoration.Coherent` and became plain `device` pointers in MSL. On `applegpu_g13s` (M1 Pro, `metal 32023.928`), plain `device` compiles to non-coherent L1-cached loads/stores (`cache bits 0xc0`), which stay stale across GPU cores even across `atomic_thread_fence(..., thread_scope_device)`.
+- **Fix:** `ALdg` and `AStg` tag `Operation.GlobalCoherent` when bits `77..80` are `0x7` (`.STRONG.GPU`) or `0xa` (`.STRONG.SYS`). `GlobalToStorage` records every resolved storage buffer binding (inline, single-target, and multi-target helpers, including cached helper reuse) in `ShaderProperties.CoherentStorageBuffers`, and `Declarations.DeclareBuffers` emits SPIR-V `Decoration.Coherent` on those buffer variables, which SPIRV-Cross lowers at our MSL 3.2 target to `coherent device` (`@air.load.device_coherent` / `@air.store.device_coherent`; L1-bypass `0xf0` on `applegpu_g13s`). Non-coherent `.CONSTANT` (`0x4`) and `.STRONG.CTA` (`0x5`) buffers keep plain `device` / `const device` and full `wide_loads` / `constant_reads` optimization. Across 35 unpacked Switch 2 titles, 10 games use `.STRONG.GPU` `LDG`/`STG` in compute shaders (*Indiana Jones and the Great Circle*, *Oblivion Remastered*, *FINAL FANTASY VII REBIRTH*, *Fast Fusion*, *Cyberpunk 2077*, *Ocarina of Time*, and four other UE5 titles). Open: reporter retest on M1 Pro (`Apple7`) to confirm no secondary threadgroup forward-progress limit on `1536×1×1` persistent dispatches.
+- **Found on:** [The Elder Scrolls IV: Oblivion Remastered](../../dm/games/0400A71024D16000/README.md#found-on-this-game) ([GitHub issue #4581](https://github.com/seedds/nxnative/issues/4581)): 61 global compute shaders including the six Nanite persistent culling kernels (`02c7d8370dc5d257`, `0556bac2ba6e0dbb`, `09b8f83cacf8321a`, `bae6562bbc25d703`, `7277535b35ce8093`, `861834a7fa9e477c`).
+- **Check:** `DMSH_TEST_XLATE=dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate python3 dm/gfx/tests/test_dmsh_ampere_mem.py StrongGlobalCoherence`; all 61 Oblivion strong shaders emit `coherent device` on their coherent queues only and compile cleanly with `metal` (`32023.928`), and all six Nanite culling kernels compile with `metal-tt -arch applegpu_g13s`.
 
 ### 64-bit image max and min (SURED.MAX.U64)
 

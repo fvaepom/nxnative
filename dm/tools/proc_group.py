@@ -175,6 +175,7 @@ def stop_all(groups, sig=signal.SIGTERM):
         if not alive:
             for g in groups: g.p.wait()
             return
+    except Exception: raise   # only interrupts / SIGTERM / SystemExit are deferred; never spin on a real error
     except BaseException as e: late = e   # a second interrupt or SIGTERM: no more grace
     while True:   # each step can be repeated; an interrupt here only repeats it
         try:
@@ -186,6 +187,7 @@ def stop_all(groups, sig=signal.SIGTERM):
                 if not alive or time.monotonic() >= end: break
                 time.sleep(TICK)
             break
+        except Exception: raise
         except BaseException as e: late = e
     if late is not None: raise late
 
