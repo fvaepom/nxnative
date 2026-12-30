@@ -78,6 +78,14 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Found on:** [GRID Autosport](../../dm/games/0100DC800A602000/README.md) v0 (`1.4RC9`, SDK 8.2.0, [issue #3730](https://github.com/seedds/nxnative/issues/3730)), both on a derived profile and on a provisional profile during GLSLC capture.
 - **Check:** `make -C dm/host/tests GAME=010015100B514000 memory memory-tsan memory-profile` verifies the 2 GB Mac default, `DM_STACK_SIZE` compact-region override and exhaustion/reclaim behavior, `mem_alias_align` preservation, and `reserve_guest_as` entitled/unentitled/borderline/override iOS probe paths.
 
+### SDK 0 hardcodes 36-bit address-space bounds
+
+- **Symptom:** an `nn::diag` abort (`Break#1 reason=0 Result=0`) under `nn::os::detail::ThreadManager::CreateThread` with no `[RED] MapMemory refused` line, on an SDK 0 (`nnSdk-0_12_*`) binary.
+- **Cause:** `nnosInitialize` in SDK 0 never queries `svcGetInfo` for the ASLR or stack region; it constructs `AddressSpaceAllocator(this, 0x8000000, 0x1000000000, 0x4000)` (ASLR) and `(this, 0x8000000, 0x80000000, 0x4000)` (stack) from hardcoded 36-bit process constants. `hle_stack_alloc.c` only recognized the host's `[g_stack, g_stack + g_stack_cap)` bounds, so SDK 0 picked destinations below 2 GB that `svcMapMemory` rejected silently with `0xdc01` (`map_arguments`).
+- **Fix:** when `dm_sdk_major() == 0`, `hle_stack_alloc.c` (`sdk0_rewrite_region`) replaces those exact `(0x8000000, 0x80000000)` and `(0x8000000, 0x1000000000)` constructor bounds with the host's actual stack and guest AS bounds (`dm_guest_regions`, `hle_svc.c`) before forwarding to the SDK constructor and tracking the stack allocator. SDK 1+ is unchanged.
+- **Found on:** Cars 3: Driven to Win 1.0.0 (`01008D1001512000`, `nnSdk-0_12_17`, [PR #4094](https://github.com/seedds/nxnative/pull/4094)); ARMS 1.0.0 (`01009B500007C000`, `nnSdk-0_12_17`, [issue #4647](https://github.com/seedds/nxnative/issues/4647)).
+- **Check:** `t_stack_alloc` verifies SDK 0 stack/ASLR rewriting and deterministic stack routing, non-matching SDK 0 ranges left untouched, and SDK 1+ ignoring the constants.
+
 ### Shared memory maps in the ASLR region
 
 - **Symptom:** after creating `hid:ar`, the SDK calls `nn::os::MapSharedMemory` and aborts with `Result 0xdc01`.
@@ -727,9 +735,9 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 
 - **Symptom:** up to 192 MiB of private GPU memory stays in upload slots after a scene load, even when steady play needs little staging.
 - **Cause:** the three slots retain a primary block sized by past demand and one overflow block, each up to 32 MiB. The upload batch budget limits temporary staging and leaves these cached blocks resident.
-- **Fix:** opt-in for NVN (`DM_NVN_UPLOAD_IDLE_MS`, default `0` on all platforms). At the start of a submission, completed slots idle for the interval drop both blocks and their cached demand. An active slot drops an unused overflow block after the interval and sizes its next primary allocation by recent demand. Busy slots keep their buffers until upload completion. The host commits the removals before it encodes new uploads. Setting the switch explicitly, including to `0`, logs retained slot MiB, allocations and trims at startup, on the first trim, and every 30 seconds while submitting.
+- **Fix:** NVN trims idle upload staging after 2,000 ms when Metal reports a nonzero recommended working set below 6 GiB. Otherwise idle trimming defaults to off. Set `DM_NVN_UPLOAD_IDLE_MS` to a positive interval in milliseconds to override the delay or to `0` to disable idle trimming. At the start of a submission, completed slots idle for the interval drop both blocks and their cached demand. An active slot drops an unused overflow block after the interval and sizes its next primary allocation by recent demand. Busy slots keep their buffers until upload completion. The host commits the removals before it encodes new uploads. With idle trimming enabled or an explicit `0`, the host logs retained slot MiB, allocations and trims at startup, on the first trim, and every 30 seconds while submitting.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md). The [original PR](https://github.com/seedds/nxnative/pull/1491) reported 192 MiB retained with trimming off and 0 MiB at the 30-second samples with a 2,000 ms interval during five minutes on an M4 Pro Mac. Staging allocations rose from 19 to 46, and GPU p50 was 21–23 ms in both runs. The [matched M5 iPad Pro test](https://github.com/seedds/nxnative/pull/1491#issuecomment-6966693656) is pending.
-- **Check:** `make -C dm/gfx/tests GAME=<id> check_t_upload_idle` checks retention by default and at explicit zero, pending uploads behind a GPU gate, overflow and primary trimming, residency removal, allocation size after trimming, and upload readback with Metal validation.
+- **Check:** `make -C dm/gfx/tests GAME=<id> check_t_upload_idle` checks the defaults at 0, 5 and 6 GiB, retention at explicit zero, pending uploads behind a GPU gate, overflow and primary trimming, residency removal, allocation size after trimming, and upload readback with Metal validation.
 
 ### Two source buffers for each staged upload from a large pool
 

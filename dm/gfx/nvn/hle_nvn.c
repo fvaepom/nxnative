@@ -228,7 +228,7 @@ static const int g_devinfo2[] = {
 };
 // The NVN API version the game's own driver would report follows its SDK: games check it and create no device on a mismatch. SDK 10 and older are API 53 (Super Mario 3D World 10.4,
 // Age of Calamity 9.6, Link's Awakening 8, Odyssey 7.3, Three Houses 6.5); SDK 11 and later take 55.15
-__attribute__((weak)) int dm_sdk_major(void) { return 0; }   // loader.c; graphics unit tests have no loader
+__attribute__((weak)) int dm_sdk_major(void) { return -1; }   // loader.c; graphics unit tests have no loader
 __attribute__((weak)) int dm_sdk_ounce(void) { return 0; }
 __attribute__((weak)) int dm_sdk_nvn1_minor(void) { return -1; }
 __attribute__((weak)) int dm_sdk_nvn2_item(unsigned item, int *out) { (void)item; (void)out; return 0; }
@@ -244,7 +244,8 @@ static void nvn_api(int api[2]) {
     if (dm_sdk_ounce()) { api[0] = 231; if (!dm_sdk_nvn2_item(1, &api[1])) api[1] = g_devinfo2[1]; }
     else if (DM_SDK_OLD(m)) { api[0] = 53; int minor = dm_sdk_nvn1_minor(); api[1] = minor >= 0 ? minor : 313; }
     else { api[0] = g_devinfo[0]; api[1] = g_devinfo[1]; }
-    LOG("[nvn] device API %d.%d (SDK %d%s)", api[0], api[1], m, dm_sdk_ounce() ? ", Switch 2" : "");
+    if (m < 0) LOG("[nvn] device API %d.%d (SDK unknown%s)", api[0], api[1], dm_sdk_ounce() ? ", Switch 2" : "");
+    else LOG("[nvn] device API %d.%d (SDK %d%s)", api[0], api[1], m, dm_sdk_ounce() ? ", Switch 2" : "");
 }
 NVN(nvnDeviceGetInteger, void, const NVNdevice *d, NVNdeviceInfo what, int *out) {
     (void)d;
@@ -571,9 +572,7 @@ static void dpool_finalize(dpool_t *pool, int tex) {
     const int n = part ? g_dpool_part[k].size : pool->n;   // the IDs past a part range are other pools'
     pthread_mutex_unlock(&g_dpool_mu);
     // NVN requires the game to finish using the pool before finalizing it. Retire its registrations before the range can be reused.
-    for (int id = b; id < b + n; id++) {
-        if (tex) mtl_reg_tex(id, NULL, NULL); else mtl_reg_samp(id, NULL);
-    }
+    if (tex) mtl_unreg_tex_range(b, n); else mtl_unreg_samp_range(b, n);
     pool->n = 0;
     pool->base = tex ? 0 : ~0;
     pthread_mutex_lock(&g_dpool_mu);
@@ -1673,8 +1672,11 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     if (!o->fenced) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
     if (o->fenced == NVN_SYNC_GL) {
         if (dm_gl_wait_serial(o->fence, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+        if (!timeout) return sync_expired(o, timeout, 0);
         uint64_t t0 = now_ns();
-        int ok = timeout && dm_gl_wait_serial(o->fence, timeout);
+        dm_thread_native_wait(1);
+        int ok = dm_gl_wait_serial(o->fence, timeout);
+        dm_thread_native_wait(0);
         atomic_fetch_add(&g_sync_ns, now_ns() - t0);
         return ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : sync_expired(o, timeout, now_ns() - t0);
     }
@@ -1687,10 +1689,24 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
         if (!ok) return sync_expired(o, timeout, now_ns() - t0);
         return waited ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
     }
-    if(o->fenced==3) { if(nvn_sync_wait(o,0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; uint64_t t0=now_ns(); int ok=nvn_sync_wait(o,timeout); atomic_fetch_add(&g_sync_ns,now_ns()-t0); return ok?NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED:sync_expired(o,timeout,now_ns()-t0); }
+    if (o->fenced == 3) {
+        if (nvn_sync_wait(o, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+        if (!timeout) return sync_expired(o, timeout, 0);
+        uint64_t t0 = now_ns();
+        dm_thread_native_wait(1);
+        int ok = nvn_sync_wait(o, timeout);
+        dm_thread_native_wait(0);
+        atomic_fetch_add(&g_sync_ns, now_ns() - t0);
+        return ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : sync_expired(o, timeout, now_ns() - t0);
+    }
     int (*w)(uint64_t, uint64_t) = o->fenced == 2 ? mtl_wait_acq : mtl_wait;
     if (w(o->fence, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
-    uint64_t t0 = now_ns(); int ok = w(o->fence, timeout); atomic_fetch_add(&g_sync_ns, now_ns() - t0);   // the frame's blocked SyncWait time (@sync_ms)
+    if (!timeout) return sync_expired(o, timeout, 0);
+    uint64_t t0 = now_ns();
+    dm_thread_native_wait(1);
+    int ok = w(o->fence, timeout);
+    dm_thread_native_wait(0);
+    atomic_fetch_add(&g_sync_ns, now_ns() - t0);   // the frame's blocked SyncWait time (@sync_ms)
     return ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : sync_expired(o, timeout, now_ns() - t0);
 }
 NVN(nvnEventBuilderSetDefaults, void, NVNeventBuilder *b) { memset(b, 0, sizeof(ev_builder_t)); }
@@ -1767,7 +1783,7 @@ NVN(nvnQueueGetTotalComputeMemoryUsed, size_t, NVNqueue *q) { (void)q; return 0;
 NVN_NOPROTO(nvnQueueGetTotalRayTracingMemoryUsed, size_t, NVNqueue *q) { (void)q; return 0; }
 NVN(nvnQueueResetMemoryUsageCounts, void, NVNqueue *q) { (void)q; }
 NVN(nvnQueueFlush, void, NVNqueue *q) { (void)q; }
-NVN(nvnQueueFinish, void, NVNqueue *q) { nvn_queue_finish((queue_t *)q); }
+NVN(nvnQueueFinish, void, NVNqueue *q) { dm_thread_native_wait(1); nvn_queue_finish((queue_t *)q); dm_thread_native_wait(0); }
 
 // ---------- Command buffer: record into the game's command memory, perform CPU-visible side effects at submit ----------
 #define CB(c) ((cmd_t *)(c))
@@ -2766,6 +2782,7 @@ static uint64_t g_drain_generation;
 static _Atomic int g_archive_handoff;
 static _Atomic(const char *) g_drain_step;
 __thread _Atomic int dm_host_work;   // see dm.h (defined here: the graphics unit tests compile this file but not hle_thread.c)
+__attribute__((weak)) void dm_thread_native_wait(int entering) { (void)entering; }   // hle_thread.c; graphics unit tests have no guest scheduler
 static void gfx_enter(void) { pthread_mutex_lock(&g_susp_mu); while (g_susp) pthread_cond_wait(&g_susp_cv, &g_susp_mu); g_inflight_api++; pthread_mutex_unlock(&g_susp_mu); dm_host_work++; }
 static void gfx_leave(void) { dm_host_work--; pthread_mutex_lock(&g_susp_mu); g_inflight_api--; pthread_cond_broadcast(&g_susp_cv); pthread_mutex_unlock(&g_susp_mu); }
 void dm_gfx_enter(void) { gfx_enter(); }   // the same gate for the Vulkan layer's submits and presents (dm/gfx/vk)
@@ -3179,13 +3196,18 @@ static int acq_wait_run(acq_wait_t *aw, uint64_t timeout_ns, int *waited) {
         if (aw->done == 0) break;
         if (!timeout_ns) { pthread_mutex_unlock(&acq_mu); return 0; }
         *waited = 1;
-        if (timeout_ns == UINT64_MAX) pthread_cond_wait(&acq_cv, &acq_mu);
-        else {
+        if (timeout_ns == UINT64_MAX) {
+            dm_thread_native_wait(1);
+            pthread_cond_wait(&acq_cv, &acq_mu);
+            dm_thread_native_wait(0);
+        } else {
             uint64_t now = now_ns();
             if (now >= deadline) { pthread_mutex_unlock(&acq_mu); return 0; }
             uint64_t left = deadline - now;
             struct timespec ts = {(time_t)(left / 1000000000ull), (long)(left % 1000000000ull)};
+            dm_thread_native_wait(1);
             pthread_cond_timedwait_relative_np(&acq_cv, &acq_mu, &ts);
+            dm_thread_native_wait(0);
         }
     }
     aw->done = 1;
@@ -3214,6 +3236,9 @@ static int acq_wait_run(acq_wait_t *aw, uint64_t timeout_ns, int *waited) {
     }
 
     int ok = 1;
+    // Release the guest core while blocked on display pacing or GPU present completion, so a same-core lower-priority thread
+    // waiting in dm_yield_to_core_peers wakes immediately instead of spinning on the 50 us handoff backstop.
+    if (timeout_ns) dm_thread_native_wait(1);
     if (!paced) {
         uint64_t rem = acq_rem_ns(timeout_ns, deadline);
         ok = acq_pace_do(o, at, rem, deadline, waited);
@@ -3237,6 +3262,7 @@ static int acq_wait_run(acq_wait_t *aw, uint64_t timeout_ns, int *waited) {
         ok = nvn_queue_present_gpu_wait_timeout(nx, rem, 0);
         if (ok) atomic_fetch_add(&g_pq_wait_ns, now_ns() - w0);
     }
+    if (timeout_ns) dm_thread_native_wait(0);
 
     uint64_t release_tk = 0, release_nx = 0;
     pthread_mutex_lock(&acq_mu);
@@ -3281,6 +3307,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
 
     if (!s) {
         int dummy = 0;
+        dm_thread_native_wait(1);
         acq_pace_do(o, at, UINT64_MAX, UINT64_MAX, &dummy);
         if (tk) {
             uint64_t w0 = now_ns();
@@ -3294,6 +3321,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
             nvn_queue_present_release(nx);
             atomic_fetch_add(&g_pq_wait_ns, now_ns() - w0);
         }
+        dm_thread_native_wait(0);
         return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
     }
 

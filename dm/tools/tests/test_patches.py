@@ -1281,18 +1281,162 @@ class Registry(unittest.TestCase):
         self.assertIn(0x52800048, words)   # mov w8,#2: the cap
         self.assertEqual(ctx.step_max, 2)
 
+    def test_sword_shield_path_lifetime(self):
+        import struct
+        from engine_patches import sword_shield_path_lifetime
+        from nso_asm import ADDI, ADRP, B, BEQ, BL, BLR, BR, CBNZW, CMPR, LDRX, MOVX, NOP, STP, STRX, SUBI
+        from nso_match import locate_stubs
+
+        rule = sword_shield_path_lifetime
+        lookup, ctor, retain, release, destroy, erase, find = 0x100, 0x400, 0x500, 0x600, 0x700, 0x900, 0xc00
+        table, slot = 0x2200, 0x2140
+        ret = 0xd65f03c0
+
+        def build(*, base=0x48, bias=8, output=20, node=1, pad=0, duplicate=False, broken=''):
+            count = base + bias
+            # Both the lookup and the destructor's erase operate under the manager lock.
+            def lock(offset):
+                return [MOVX(19, 0), ADDI(26, 19, offset), 0xc85fff48, 0xb5000068, 0xc8087f56, CBNZW(8, 12, 0)]
+
+            unlock = [0xc85f7f5f, 0xc808ff5f, CBNZW(8, 8, 0), ret]
+
+            def vcall(method):
+                return [0xf8400c08 | base << 12, LDRX(8, 8, method), BLR(8)]
+
+            def lookup_body(start):
+                words = [MOVX(output, 8), MOVX(21, 1), *lock(0x60), 0xd284c8a8, 0xf2b08448, 0xf2d39c88, 0xf2f97e48] + [NOP] * pad
+                words += [ADDI(22, 19, 0x68), ADDI(1, 31, 8), MOVX(0, 22), STRX(8, 31, 1)]
+                words += [BL(start + len(words) * 4, find), LDRX(0, 0), STRX(0, output), 0xb40000a0 + (pad << 5)]
+                hit = start + 4 * len(words)
+                words += [*vcall(2), NOP] + [NOP] * pad
+                words += [MOVX(0, 10 if broken == 'scratch' else 19), MOVX(8, 21), MOVX(23, 0), MOVX(0, 23), MOVX(1, 21)]
+                words += [BL(start + len(words) * 4, ctor)]
+                words += [MOVX(0, 23), *vcall(2), LDRX(0, output), 0xb40000a0, *vcall(3), STRX(31, output)]
+                if broken == 'release branch':
+                    words[-5] = NOP
+                if broken in ('output', 'table register', 'lock register'):
+                    words.append(MOVX({'output': output, 'table register': 22, 'lock register': 26}[broken], 19))
+                if broken == 'hit interior':
+                    words.append(BEQ(start + len(words) * 4, hit + 4))
+                words += [NOP] * pad + [ADDI(1, 31, 8), MOVX(0, 19 if broken == 'other table' else 22), STRX(23, output)]
+                words += [BL(start + len(words) * 4, find), STRX(23, 0)]
+                words[(hit - start) // 4 + 3] = B(hit + 12, start + len(words) * 4)
+                if broken == 'miss':
+                    words[(hit - start) // 4 - 1] = 0xb4000040  # jumps into the retain call
+                return words + unlock
+
+            removal = [MOVX(20, 1), *lock(0x68 if broken == 'lock' else 0x60)]
+            first = len(removal) * 4 + 4
+            gap = 0 if broken == 'adjacent absent' else pad + 1
+            second = first + 16 + gap * 4
+            done = second + 16
+            for position in (first, second):
+                removal += [MOVX(node, 31), LDRX(9, node, 3), CMPR(9, 20), BEQ(position + 8, done) | 1]
+                if position == first:
+                    removal += [NOP] * gap
+            removal += [B(second + 12, first + 12), *unlock]
+            methods = {
+                lookup: lookup_body(lookup), find: [ADDI(0, 20, 24), ret], erase: removal,
+                ctor: [MOVX(19, 0), ADRP(9, ctor + 4, slot), LDRX(9, 9, (slot & 0xfff) // 8),
+                       ADDI(10, 9, 16), 0xb900027f | count << 8, STP(10, 8, 19, 0), ADDI(8, 9, 72), STRX(8, 19, base // 8), ret],
+                retain: [ADDI(8, 0, bias), 0x885ffd09, 0x11000529, 0x880afd09, CBNZW(10, 12, 0), ret],
+                release: [MOVX(8, 0), SUBI(0, 0, base), ADDI(8, 8, bias), 0x885ffd09, 0x71000529, 0x880afd09,
+                          CBNZW(10, 12, 0), 0x54000081, LDRX(8, 0), LDRX(1, 8, 2), BR(1), ret],
+                destroy: [MOVX(19, 0), MOVX(1, 19), BL(destroy + 8, erase), ret],
+            }
+            if duplicate:
+                methods[0xe00] = lookup_body(0xe00)
+            if broken == 'count':
+                methods[release][2] = ADDI(8, 8, bias + 4)
+            if broken == 'node':
+                methods[find][0] = ADDI(0, 20, 32)
+            if broken == 'init':
+                methods[ctor][4] = NOP
+            if broken == 'clobber':
+                methods[ctor].insert(6, MOVX(9, 21))
+            if broken == 'unlink':
+                methods[destroy][2] = BL(destroy + 8, find)
+            if broken == 'wrong owner':
+                methods[destroy][1:3] = [MOVX(19, 8), MOVX(1, 19), BL(destroy + 12, erase)]
+            if broken == 'rejoin':
+                removal[second // 4 + 3] = B(second + 12, first + 8)
+            image = self._make_fde_image(methods)
+            struct.pack_into('<q', image, table + 56, -base)
+            struct.pack_into('<i', image, 0x24, 0x2400 - 0x20)
+            relocs = [(slot, table), (table + 32, destroy), (table + 88, retain), (table + 96, release)]
+            struct.pack_into('<6Q', image, 0x2400, 7, 0x2600, 8, len(relocs) * 24, 0, 0)
+            for index, (address, target) in enumerate(relocs):
+                if broken == ('table', 'destroy', 'retain', 'release')[index]:
+                    target = 0
+                struct.pack_into('<QQQ', image, 0x2600 + index * 24, address, 1027, target)
+            return image
+
+        def locate(image):
+            return locate_stubs(image, 0x2000, [rule], report=lambda *_: None)
+
+        for base, bias, output, node, pad in ((0x48, 8, 20, 1, 0), (0x60, 12, 25, 3, 5)):
+            image = build(base=base, bias=bias, output=output, node=node, pad=pad)
+            (_, start, others, found), = locate(image)
+            self.assertEqual((start, others), (lookup, {'erase': erase}))
+            emitted, _, changes = self._run_stub_ctx(rule, start, others, found, image)
+            hit = lookup + found['hit']
+            self.assertEqual(emitted[0], ADDI(8, 0, base + bias))
+            self.assertEqual(emitted[-2], STRX(31, output))
+            self.assertEqual(emitted[-1], B(0x1800 + 36, hit + 16 + 4 * pad))
+            self.assertEqual(len(changes), 3)
+            self.assertEqual(changes[1][1][0] & 31, node)
+        self.assertEqual(locate(build(duplicate=True)), [])
+        for broken in ('table', 'retain', 'release', 'destroy', 'count', 'init', 'clobber', 'unlink', 'lock',
+                       'rejoin', 'miss', 'node', 'release branch', 'output', 'table register', 'lock register',
+                       'other table', 'scratch', 'wrong owner', 'hit interior', 'adjacent absent'):
+            with self.subTest(broken=broken):
+                self.assertEqual(locate(build(broken=broken)), [])
+
+    def test_sword_shield_path_lifetime_stub(self):
+        import struct
+        import capstone
+        from engine_patches import sword_shield_path_lifetime
+        from nso_asm import B
+
+        # Relocate the two functions independently. A lookup must never claim a
+        # zero count. The outgoing owner may outlive even the replacement.
+        lookup, erase, stub = 0x100, 0x900, 0x1800
+        image = bytearray(0x2000)
+        struct.pack_into('<I', image, lookup + 0xc8, 0xf8448c08)
+        struct.pack_into('<II', image, erase + 0x120, 0xf9400c29, 0xeb14013f)
+        struct.pack_into('<I', image, erase + 0x160, 0xaa1f03e1)
+        rule = sword_shield_path_lifetime
+        emitted, _, changes = self._run_stub_ctx(rule, lookup, {'erase': erase}, rule['reviewed'][0], image, patch_base=stub)
+        patches = {site: words for site, words, _ in changes}
+        self.assertEqual(patches[lookup + 0xc8], [B(lookup + 0xc8, stub)])
+        decoder = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+
+        def decode(words, address):
+            code = struct.pack(f'<{len(words)}I', *words)
+            return [(op.mnemonic, op.op_str) for op in decoder.disasm(code, address)]
+
+        self.assertEqual(decode(emitted, stub), [
+            ('add', 'x8, x0, #0x50'), ('ldaxr', 'w9, [x8]'), ('cbz', f'w9, #{stub + 28:#x}'),
+            ('add', 'w9, w9, #1'), ('stlxr', 'w10, w9, [x8]'), ('cbnz', f'w10, #{stub + 4:#x}'),
+            ('b', f'#{lookup + 0xd4:#x}'), ('clrex', ''), ('str', 'xzr, [x20]'), ('b', f'#{lookup + 0xd8:#x}'),
+        ])
+        self.assertEqual(decode(patches[erase + 0x120], erase + 0x120), [
+            ('cbz', f'x1, #{erase + 0x26c:#x}'), ('b', f'#{erase + 0x164:#x}'),
+        ])
+        self.assertEqual(patches[erase + 0x160], [B(erase + 0x160, erase + 0x26c)])
+
     def test_sword_shield_scheduler_structural_locator(self):
         # Sword and Shield share one structural fps_60 rule covering the scheduler constructor, both app period setters, the .bseq clock (+0x7a0 in 1.0.0 / +0x7a4 in 1.3.2)
         # and the material float-track evaluator (whole-frame fmov s0, s9 at 60 fps). Every site must fail closed if its anchor or verification check breaks.
         import struct
-        from engine_patches import sword_shield_battle_timing, sword_shield_scheduler, sword_shield_ui_and_curves
+        from engine_patches import sword_shield_battle_timing, sword_shield_path_lifetime, sword_shield_scheduler, sword_shield_ui_and_curves
         from nso_asm import ADRP, LDRX
         from nso_match import resolve
 
         for gid in ('0100ABF008968000', '01008DB008C2C000'):
             mod = MODS[REPO / f'dm/games/{gid}/patches.py']
             self.assertEqual(mod.MATCH_CUTS['main'], [sword_shield_scheduler, sword_shield_ui_and_curves])
-            self.assertEqual(mod.MATCH_STUBS['main'], [sword_shield_battle_timing])
+            self.assertEqual(mod.MATCH_STUBS['main'], [sword_shield_battle_timing, sword_shield_path_lifetime])
         self.assertTrue(sword_shield_scheduler['fps_60'])
         self.assertTrue(callable(sword_shield_scheduler.get('locate')))
         self.assertTrue(sword_shield_ui_and_curves['fps_60'])
@@ -3736,7 +3880,7 @@ class Registry(unittest.TestCase):
         from nso_match import resolve
 
         m = MODS[REPO / 'dm/games/0100544020572000/patches.py']
-        rule, = m.MATCH_CUTS['main']
+        rule = next(r for r in m.MATCH_CUTS['main'] if r['name'] == m.native_interval)
         self.assertTrue(rule.get('fps_60'))
         self.assertTrue(callable(rule.get('locate')))
 
@@ -3811,6 +3955,112 @@ class Registry(unittest.TestCase):
             with self.subTest(bad=label):
                 bad_logs = []
                 self.assertEqual(resolve(bad_img, 0x2000, [rule], bad_logs.append), [])
+                self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
+
+    def test_atelier_yumia_va_reservation_locator(self):
+        import struct
+        from nso_asm import ADDI, ADRP, BL
+        from nso_match import resolve
+
+        m = MODS[REPO / 'dm/games/0100544020572000/patches.py']
+        rule = next(r for r in m.MATCH_CUTS['main'] if r['name'] == m.va_reservation)
+        self.assertTrue(rule.get('alias_only'))
+        self.assertEqual(rule.get('calls'), '_ZN2nn2os21AllocateAddressRegionEPmm')
+
+        def make_image(functions, sym='_ZN2nn2os21AllocateAddressRegionEPmm', plt=0x1800, slot=0x2500):
+            img = bytearray(0x4000)
+            struct.pack_into('<I', img, 4, 0x20)
+            img[0x20:0x24] = b'MOD0'
+            struct.pack_into('<i', img, 0x24, 0x2100 - 0x20)
+            struct.pack_into('<ii', img, 0x30, 0x3000 - 0x20, 0x300c + len(functions) * 8 - 0x20)
+            img[0x3000:0x3004] = bytes((1, 0x1b, 3, 0x3b))
+            struct.pack_into('<iI', img, 0x3004, 0x3200 - 0x3004, len(functions))
+            struct.pack_into('<II', img, 0x3200, 16, 0)
+            img[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
+            for i, (start, words) in enumerate(sorted(functions.items())):
+                struct.pack_into('<' + 'I' * len(words), img, start, *words)
+                fde = 0x3240 + i * 24
+                struct.pack_into('<ii', img, 0x300c + i * 8, start - 0x3000, fde - 0x3000)
+                struct.pack_into('<IIiI', img, fde, 16, fde + 4 - 0x3200, start - (fde + 8), len(words) * 4)
+            for i, (tag, val) in enumerate(((20, 7), (23, 0x2200), (2, 24), (6, 0x2300), (5, 0x2400), (0, 0))):
+                struct.pack_into('<qQ', img, 0x2100 + i * 16, tag, val)
+            struct.pack_into('<QQq', img, 0x2200, slot, (1 << 32) | 1026, 0)
+            struct.pack_into('<I', img, 0x2318, 1)
+            raw = b'\0' + sym.encode() + b'\0'
+            img[0x2400:0x2400 + len(raw)] = raw
+            lo = slot & 0xfff
+            struct.pack_into('<4I', img, plt, ADRP(16, plt, slot), 0xf9400211 | (lo // 8) << 10, ADDI(16, 16, lo), 0xd61f0220)
+            return img
+
+        def fn_words(start=0x100, plt=0x1800, *, cap_reg=9, base_reg=8,
+                     use_orr=False, shared_x1=False, clobber_x1=False,
+                     skip_store=False, sp_store=False, extra_post=False,
+                     wrong_size=False, second_call=False):
+            mov60 = (0xb2600fe0 if use_orr else 0xd2c001e0)
+            if wrong_size:
+                mov60 = 0xd2c00100  # 32 GiB
+            body = [0xd10143ff]  # sub sp, sp, #0x50
+            if shared_x1:
+                body.append(mov60 | 1)
+                if not skip_store:
+                    body.append(0xf9000000 | ((31 if sp_store else base_reg) << 5) | 1)
+            else:
+                body.append(mov60 | cap_reg)
+                body.append(mov60 | 1)
+                if not skip_store:
+                    body.append(0xf9000000 | ((31 if sp_store else base_reg) << 5) | cap_reg)
+            if clobber_x1:
+                body.append(0xd2800001)  # mov x1, #0
+            body.append(0xaa1303e0)  # mov x0, x19
+            body.append(BL(start + len(body) * 4, plt))
+            if second_call:
+                body.append(BL(start + len(body) * 4, plt))
+            if extra_post:
+                body.append(0xd2c001ea)  # mov x10, #0xf00000000
+            body.append(0xd65f03c0)  # ret
+            return body
+
+        # Positive 1: canonical two-register movz form (1.0.0 / 1.2.1)
+        alias = set()
+        cuts = resolve(make_image({0x100: fn_words()}), 0x2000, [rule], lambda _: None, alias_only=alias)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts], [
+            (0x104, 'e901c0d2', 'e90f62b2'),
+            (0x108, 'e101c0d2', 'e10f62b2'),
+        ])
+        self.assertEqual(alias, {0x104, 0x108})
+
+        # Positive 2: reallocated register + orr immediate encoding
+        alias2 = set()
+        cuts2 = resolve(make_image({0x100: fn_words(cap_reg=12, base_reg=10, use_orr=True)}),
+                        0x2000, [rule], lambda _: None, alias_only=alias2)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts2], [
+            (0x104, 'ec0f60b2', 'ec0f62b2'),
+            (0x108, 'e10f60b2', 'e10f62b2'),
+        ])
+        self.assertEqual(alias2, {0x104, 0x108})
+
+        # Positive 3: compiler reuses x1 for both capacity store and AllocateAddressRegion argument
+        alias3 = set()
+        cuts3 = resolve(make_image({0x100: fn_words(shared_x1=True)}),
+                        0x2000, [rule], lambda _: None, alias_only=alias3)
+        self.assertEqual([(c[0], c[1], c[2]) for c in cuts3], [
+            (0x104, 'e101c0d2', 'e10f62b2'),
+        ])
+        self.assertEqual(alias3, {0x104})
+
+        # Fail-closed negatives
+        for label, fns in (
+            ('clobber_x1', {0x100: fn_words(clobber_x1=True)}),
+            ('skip_store', {0x100: fn_words(skip_store=True)}),
+            ('sp_store', {0x100: fn_words(sp_store=True)}),
+            ('extra_post', {0x100: fn_words(extra_post=True)}),
+            ('wrong_size', {0x100: fn_words(wrong_size=True)}),
+            ('second_call', {0x100: fn_words(second_call=True)}),
+            ('two_callers', {0x100: fn_words(start=0x100), 0x300: fn_words(start=0x300)}),
+        ):
+            with self.subTest(bad=label):
+                bad_logs = []
+                self.assertEqual(resolve(make_image(fns), 0x2000, [rule], bad_logs.append), [])
                 self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
 
     def test_nba_2k26_default_frame_lock_locator(self):
