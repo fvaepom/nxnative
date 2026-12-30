@@ -7,6 +7,7 @@
 #include <malloc.h>
 #endif
 #include "gfx_vk.h"
+#include "gfx_vk_gbuf_defer.h"
 #include "dmsh_abi.h"
 #include "nvn_primitive.h"
 #include "nvn_dbnd.h"
@@ -124,6 +125,70 @@ static int g_x_rtmaxcol;   // DM_VK_RT_MAXCOL (live): colour slots at/above this
 static struct { int idxed; p_draw d; p_draw_idx di; } P_sp[16]; static int P_nsp, P_sp_capture, P_sp_owe, P_sp_slot;
 static int g_x_fsoutmask = 1;   // DM_VK_FS_OUT_MASK=0 (live, A/B): disable zeroing wmask/blend on attachment slots the fragment shader does not declare (upstream nvn_mtl.m:20218)
 static int g_skip_coarse_zpre;   // DM_VK_SKIP_COARSE_ZPRE (live, default 1 only on older Maleoon drivers < 0x4916ea83): skip coarse biased depth-only pre-passes in colour passes
+static int g_x_gbuf_defer = 1;   // DM_VK_GBUF_DEFER=0 (live, A/B): disable deferring full-active-mask opaque G-buffer draws past subset opaque draws
+typedef struct {
+    VkPipeline pipe;
+    VkPipelineLayout lay;
+    uint32_t nsets, ndofs, at[6], dof_base;
+    VkDescriptorSet sets[5];
+    uint32_t nbind;
+    uint32_t bind_slot[16];
+    VkBuffer vb[16];
+    VkDeviceSize vo[16];
+    VkViewport vp;
+    VkRect2D sc;
+    float bc[4];
+    int sm[2], sw[2], sr[2];
+    p_poly_offset po;
+    float lw, db[2];
+    int has_db;
+    int indexed;
+    VkBuffer ib;
+    VkDeviceSize io;
+    VkIndexType it;
+    uint32_t count, inst, first, first_inst;
+    int32_t voff;
+} gd_entry_t;
+static gd_entry_t g_gd[VK_GD_MAX];
+static uint32_t g_gd_n;
+static uint32_t *g_gd_dofs;
+static uint32_t g_gd_dofs_n, g_gd_dofs_cap;
+static vk_gd_pass_t g_gd_pass;
+static vk_gd_hint_t g_gd_hints[VK_GD_HINT_CAP];
+static uint64_t g_gd_hint_clk;
+static gd_entry_t g_gd_cap;
+static int g_gd_req_ind, g_gd_req_tf;
+static void gbuf_defer_reset_pass(void) { g_gd_n = 0; g_gd_dofs_n = 0; memset(&g_gd_pass, 0, sizeof g_gd_pass); }
+static int gbuf_defer_dofs_push(const uint32_t *src, uint32_t n, uint32_t *base_out) {
+    if (!n) { *base_out = g_gd_dofs_n; return 1; }
+    if (g_gd_dofs_n + n > g_gd_dofs_cap) {
+        uint32_t ncap = g_gd_dofs_cap ? g_gd_dofs_cap * 2u : 4096u;
+        while (ncap < g_gd_dofs_n + n) ncap *= 2u;
+        uint32_t *p = (uint32_t *)realloc(g_gd_dofs, (size_t)ncap * sizeof(uint32_t));
+        if (!p) return 0;
+        g_gd_dofs = p; g_gd_dofs_cap = ncap;
+    }
+    memcpy(g_gd_dofs + g_gd_dofs_n, src, (size_t)n * sizeof(uint32_t));
+    *base_out = g_gd_dofs_n; g_gd_dofs_n += n;
+    return 1;
+}
+static int draw_may_write_mem(void) {
+    for (int st = 0; st < 3; st++) {
+        vkshader_t *sh = S.sh[st]; if (!sh) continue;
+#if defined(DM_OHOS)
+        if (sh->sb_rw_mask) return 1;
+#endif
+        for (int i = 0; i < sh->nbind; i++) {
+            uint8_t d = sh->b[i].desc;
+            if (d == RD_STORAGE || d == RD_STORAGE_TBUF) return 1;
+#if !defined(DM_OHOS)
+            if (d == RD_SSBO) return 1;
+#endif
+        }
+    }
+    return 0;
+}
+static void gbuf_defer_flush(VkCommandBuffer cb);
 #if defined(DM_OHOS)
 static int g_rt_sub_depth;       // DM_VK_RT_SUB_DEPTH (live, default 1 on Maleoon): continue TBDR render pass across [C, D] -> [C] -> [C, D] / MRT subsets
 static int g_cs_hoist;           // DM_VK_CS_HOIST (live, default 1 on Maleoon): hoist RT-disjoint compute dispatches ahead of render pass open
@@ -231,6 +296,7 @@ static void x_read(void) {
     // Driver 0x4916ea83+ no longer shows the black cliff patches from e2cbb1ed5, and skipping BotW's
     // coarse terrain z-prepass (362679b14007e5cc) lets occluded emissive draws leak into target 5.
     g_skip_coarse_zpre = (e = getenv("DM_VK_SKIP_COARSE_ZPRE")) ? atoi(e) : (V.props.vendorID == 0x19e5u && V.props.driverVersion < 0x4916ea83u ? 1 : 0);
+    g_x_gbuf_defer = !((e = getenv("DM_VK_GBUF_DEFER")) && !atoi(e));
 #if defined(DM_OHOS)
     g_rt_sub_depth = (e = getenv("DM_VK_RT_SUB_DEPTH")) ? atoi(e) : (V.props.vendorID == 0x19e5u ? 1 : 0);
     g_cs_hoist = (e = getenv("DM_VK_CS_HOIST")) ? atoi(e) : (V.props.vendorID == 0x19e5u ? 1 : 0);
@@ -290,7 +356,7 @@ void vk_exec_reset(void) {   // a new submission: NVN state does not carry over 
     vk_seen_poll();
     vk_pframe_set_check();
 #endif
-    g_rc_npend = 0; g_rc_skip = 0;
+    g_rc_npend = 0; g_rc_skip = 0; gbuf_defer_reset_pass();
     S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; S.dup_prefer = 0; S.dup_omit = 0; g_cb_draws = 0; g_ord_parts = 0; g_psplit_now = 0; P_sp_capture = 0; P_sp_owe = 0; P_nsp = 0; g_set_epoch++; x_read();
     if (g_memo_prof) { static unsigned submissions; if (++submissions % 300 == 0) memo_prof_report(); }
     if (g_prof_on) { extern uint64_t g_pkg_ns, g_pkg_n; memset(g_prof_ns, 0, sizeof g_prof_ns); g_prof_t0 = tick(); g_prof_pkg0 = g_pkg_ns; g_prof_npkg0 = g_pkg_n; g_prof_pipes0 = g_vkst.pipes_built; }
@@ -772,7 +838,7 @@ void vk_end_pass(void) {
             if (P_sa.imageView && P_sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) P_sa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, P_sa.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         }
         (void)pass_commit(); }
-    if (S.pass_open == 1) { if (S.rp_pass) vkCmdEndRenderPass(vk_cmd()); else vkCmdEndRendering(vk_cmd()); void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws); vk_pass_ts(1, S.pass_w, S.pass_h, (uint32_t)S.cfmt[0], (uint32_t)g_pass_draws | (g_pass_draws ? (uint32_t)((g_pass_bb[2] - g_pass_bb[0]) & 0xffff) << 16 : 0));
+    if (S.pass_open == 1) { if (g_gd_n) gbuf_defer_flush(vk_cmd()); if (S.rp_pass) vkCmdEndRenderPass(vk_cmd()); else vkCmdEndRendering(vk_cmd()); void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws); vk_pass_ts(1, S.pass_w, S.pass_h, (uint32_t)S.cfmt[0], (uint32_t)g_pass_draws | (g_pass_draws ? (uint32_t)((g_pass_bb[2] - g_pass_bb[0]) & 0xffff) << 16 : 0));
 #if defined(DM_OHOS)
         if (g_pass_draws && S.ncol > 0 && P_att[0].oim && P_att[0].oim->aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
             P_att[0].oim->w >= 640 && P_att[0].oim->h >= 360 && P_att[0].oim->samples <= 1 &&
@@ -816,6 +882,7 @@ void vk_end_pass(void) {
         pass_dump(); if (g_x_tracepass >= 0 && g_sub_pass - 1 == g_x_tracepass) { setenv("DM_VK_TRACE_PASS", "-1", 1); g_x_tracepass = -1; } }
     if (S.pass_open == 1 && g_lin_back && g_pass_draws) lin_back();
     if (S.pass_open == 1) crumb_mark(0);
+    gbuf_defer_reset_pass();
     S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; S.dup_omit = 0; g_tf_in_pass = 0;
 #if defined(DM_OHOS)
     P_nfb = 0;
@@ -1152,6 +1219,7 @@ static int clear_masked(const p_clear_color *c, VkRect2D r) {   // 1 = done
     uint32_t kind = (f && f->is_sint) ? 2u : (f && f->is_int) ? 1u : 0u;
     VkPipeline p = mc_pipeline((uint32_t)c->index, kind, c->mask); if (!p) return 0;
     if (!pass_commit()) return 1;
+    if (g_gd_n) gbuf_defer_flush(vk_cmd());
     static int mc_log;
     if (mc_log++ < 8) VKLOG("clear_masked: idx=%d kind=%u mask=%#x ncol=%d rect=%d,%d %ux%u", c->index, kind, c->mask, S.ncol, r.offset.x, r.offset.y, r.extent.width, r.extent.height);
     VkCommandBuffer cb = vk_cmd();
@@ -1235,6 +1303,7 @@ static void clear_color(const p_clear_color *c) {
     }
     if (!pass_commit()) return;
     if (r.rect.extent.width && r.rect.extent.height) {
+        if (g_gd_n) gbuf_defer_flush(vk_cmd());
         vkCmdClearAttachments(vk_cmd(), 1, &a, 1, &r);
         if (cim && cim == P_att[c->index].oim && cim->levels == 1 && cim->layers == 1 && (c->mask & 0xf) == 0xf && pass_whole(r.rect)) {
             cim->col_clean_valid = 1;
@@ -1273,6 +1342,7 @@ static void clear_ds(const p_clear_ds *c) {
     }
     if (!pass_commit()) return;
     if (r.rect.extent.width && r.rect.extent.height) {
+        if (g_gd_n) gbuf_defer_flush(vk_cmd());
         vkCmdClearAttachments(vk_cmd(), 1, &a, 1, &r);
         if (dim && dim->levels == 1 && dim->layers == 1) {
             if (pass_whole(r.rect)) {
@@ -3155,9 +3225,6 @@ static int prepare_draw(int prim, int indexed) {
             if (k.wmask[ci]) { img_col_dirty(P_att[ci].im); img_col_dirty(P_att[ci].oim); }
         }
     }
-    if (p != S.bound_pipe) { uint64_t tb = g_prof_on ? tick() : 0; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); S.bound_pipe = p; if (g_prof_on) g_prof_ns[4] += tick() - tb; }
-    set_dynamic(cb);
-    if (var == 1) { vkCmdSetDepthBias(cb, 0, 0, 0); memset(&g_bc.po, 0xff, sizeof g_bc.po); }
     uint32_t at[6] = {0};   // where each set's dynamic offsets start in dall
     for (int i = 0; i < nsets; i++) { at[i] = ndofs; for (int st = 0; st < 3; st++)   // the dynamic offsets: by set, then binding
         if (S.sh[st] && !(st == 1 && k.raster_discard) && S.sh[st]->set == i) { memcpy(dall + ndofs, dofs[i], sizeof(uint32_t) * (size_t)S.sh[st]->ndyn); ndofs += (uint32_t)S.sh[st]->ndyn; } }
@@ -3167,6 +3234,82 @@ static int prepare_draw(int prim, int indexed) {
 #else
     for (int i = 0; i < nsets; i++) if (!sets[i]) sets[i] = vk_alloc_set(dsl[i]);   // an absent stage's set: from the empty layout vk_pipeline_layout filled in
 #endif
+    {
+        uint32_t active_mask = 0, wm_slots = 0; uint8_t partial_wm = 0;
+        for (int i = 0; i < (int)k.ncol && i < 8; i++) {
+            uint32_t cm = (S.chmask.mask >> (4 * i)) & 0xfu;
+            if (S.cfmt[i] && !(S.rt_col_hidden & (1u << i)) && cm) active_mask |= 1u << i;
+            if (k.wmask[i]) { wm_slots |= 1u << i; if (k.wmask[i] != cm) partial_wm = 1; }
+        }
+        int dbg_mode = g_tracing || g_var_now || g_x_tracepass >= 0 || g_ubolog_key || P_sp_capture ||
+                       (g_x_logfs && S.sh[1] && S.sh[1]->key == g_x_logfs) || (dbg_draw() & 3) || draw_allowed() != 1;
+        g_gd_pass.ncol = k.ncol;
+        g_gd_pass.has_depth = (has_depth && !S.rt_depth_hidden) ? 1u : 0u;
+        g_gd_pass.n_deferred = g_gd_n;
+        g_gd_pass.hint_omit_mask = (g_gd_pass.has_depth && k.ncol >= 4 && vk_gd_popcount(active_mask) >= 3u)
+            ? vk_gd_hint_get(g_gd_hints, S.pass_w, S.pass_h, k.ncol, k.dfmt, k.cfmt, S.dup_omit, active_mask) : 0u;
+        uint32_t prev_omit = g_gd_pass.omit_mask;
+        vk_gd_draw_t gd_dw = {
+            .active_mask = active_mask, .wm_slots = wm_slots,
+            .enabled = (uint8_t)(g_x_gbuf_defer != 0),
+            .dt = (uint8_t)k.dt, .dw = (uint8_t)k.dw, .df = (uint8_t)k.df,
+            .st = (uint8_t)k.st, .blend_en = (uint8_t)(k.blend_en != 0), .logic_en = (uint8_t)k.logic_en,
+            .dual = (uint8_t)k.dual, .raster_discard = (uint8_t)k.raster_discard,
+            .depth_repl = (uint8_t)(S.sh[1] && S.sh[1]->depth_repl),
+            .may_write_mem = (uint8_t)draw_may_write_mem(),
+            .is_indirect = (uint8_t)g_gd_req_ind, .is_tf = (uint8_t)(g_gd_req_tf != 0),
+            .debug_mode = (uint8_t)dbg_mode,
+            .has_fs_out = (uint8_t)(S.sh[1] && S.sh[1]->out_locs != 0),
+            .partial_wmask = partial_wm,
+        };
+        int gd_act = vk_gd_classify(&g_gd_pass, &gd_dw);
+        if (g_gd_pass.omit_mask != prev_omit && g_gd_pass.active_mask)
+            vk_gd_hint_put(g_gd_hints, &g_gd_hint_clk, S.pass_w, S.pass_h, k.ncol, k.dfmt, k.cfmt, S.dup_omit, g_gd_pass.active_mask, g_gd_pass.omit_mask);
+        if (gd_act == VK_GD_ACT_FLUSH_PASS && g_gd_n) gbuf_defer_flush(cb);
+        else if (gd_act == VK_GD_ACT_DEFER) {
+            uint32_t dof_base = 0;
+            if (gbuf_defer_dofs_push(dall, ndofs, &dof_base)) {
+                memset(&g_gd_cap, 0, sizeof g_gd_cap);
+                g_gd_cap.pipe = p; g_gd_cap.lay = layout; g_gd_cap.nsets = (uint32_t)nsets; g_gd_cap.ndofs = ndofs; g_gd_cap.dof_base = dof_base;
+                memcpy(g_gd_cap.at, at, sizeof at); memcpy(g_gd_cap.sets, sets, sizeof sets);
+                float vx = S.vp[0][0], vy = S.vp[0][1], vw = S.vp[0][2], vh = S.vp[0][3];
+                if (vw == 0 && vh == 0) { vw = (float)S.pass_w; vh = (float)S.pass_h; }
+                VkViewport vp = {vx, vy, vw, vh, S.dnear, S.dfar};
+                if (g_lower_left && !g_flipy) { vp.y = (float)S.pass_h - vy; vp.height = -vh; }
+                else if (!g_lower_left && g_flipy) { vp.y = vy + vh; vp.height = -vh; }
+                { uint32_t sw; memcpy(&sw, S.vp_sw[0], 4); if (sw == 0x100) { vp.y += vp.height; vp.height = -vp.height; } }
+                if (vp.minDepth < 0) vp.minDepth = 0; if (vp.maxDepth > 1) vp.maxDepth = 1;
+                VkRect2D sc = scissor_rect();
+                { int32_t vx0 = (int32_t)fmaxf(vp.x, 0), vy0 = (int32_t)fmaxf(fminf(vp.y, vp.y + vp.height), 0), vx1 = (int32_t)(vp.x + vp.width), vy1 = (int32_t)fmaxf(vp.y, vp.y + vp.height);
+                  int32_t x0 = sc.offset.x > vx0 ? sc.offset.x : vx0, y0 = sc.offset.y > vy0 ? sc.offset.y : vy0, x1 = sc.offset.x + (int32_t)sc.extent.width < vx1 ? sc.offset.x + (int32_t)sc.extent.width : vx1, y1 = sc.offset.y + (int32_t)sc.extent.height < vy1 ? sc.offset.y + (int32_t)sc.extent.height : vy1;
+                  if (x0 < g_pass_bb[0]) g_pass_bb[0] = x0; if (y0 < g_pass_bb[1]) g_pass_bb[1] = y0; if (x1 > g_pass_bb[2]) g_pass_bb[2] = x1; if (y1 > g_pass_bb[3]) g_pass_bb[3] = y1; }
+                g_gd_cap.vp = vp; g_gd_cap.sc = sc; memcpy(g_gd_cap.bc, S.blendc, sizeof g_gd_cap.bc);
+                memcpy(g_gd_cap.sm, S.smask, sizeof g_gd_cap.sm); memcpy(g_gd_cap.sw, S.swmask, sizeof g_gd_cap.sw); memcpy(g_gd_cap.sr, S.sref, sizeof g_gd_cap.sr);
+                g_gd_cap.po = S.pofs;
+                float lw = 1.0f;
+                if (wline_hw_on() && S.line_width > 0.0f && isfinite(S.line_width)) {
+                    float lo = V.props.limits.lineWidthRange[0], hi = V.props.limits.lineWidthRange[1];
+                    if (hi < lo) { lo = hi = 1.0f; }
+                    lw = S.line_width < lo ? lo : S.line_width > hi ? hi : S.line_width;
+                }
+                g_gd_cap.lw = lw;
+                if (dbnd_hw_on() && dbnd_resolve(S.dbnd.on, S.dbnd.lo, S.dbnd.hi, g_gd_cap.db) == DBND_TEST) g_gd_cap.has_db = 1;
+                g_gd_cap.nbind = k.nbind;
+                for (uint32_t i = 0; i < k.nbind; i++) {
+                    uint32_t b = k.bind[i].binding; VkBuffer buf; VkDeviceSize off;
+                    if (!zero_shared && zero_binding >= 0 && b == (uint32_t)zero_binding) { buf = vk_zero_buffer(); off = 0; }
+                    else if (!vk_buf_at(S.vbuf[b].address, 1, &buf, &off)) { buf = vk_zero_buffer(); off = 0; VKRED_ONCE(51, "vertex buffer outside the memory pools"); }
+                    g_gd_cap.bind_slot[i] = b; g_gd_cap.vb[i] = buf; g_gd_cap.vo[i] = off;
+                }
+                (void)indexed;
+                return 2;
+            }
+            if (g_gd_n) gbuf_defer_flush(cb);
+        }
+    }
+    if (p != S.bound_pipe) { uint64_t tb = g_prof_on ? tick() : 0; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); S.bound_pipe = p; if (g_prof_on) g_prof_ns[4] += tick() - tb; }
+    set_dynamic(cb);
+    if (var == 1) { vkCmdSetDepthBias(cb, 0, 0, 0); memset(&g_bc.po, 0xff, sizeof g_bc.po); }
     // DM_VK_SETSPLIT=1 (live): under the same layout, only the run of sets whose handle or dynamic offsets changed is bound again. Adreno's vkCmdBindDescriptorSets
     // took ~22% of the replay thread on Unicorn Overlord's battle map (one load in it), and a draw that moves only its vertex stage's offsets sent the fragment set too
     if (!(dbg_draw() & 4) && g_setsplit && !bc_fresh() && g_bc.lay == layout && g_bc.nsets == (uint32_t)nsets && g_bc.ndofs == ndofs) {
@@ -3357,6 +3500,72 @@ static void vbuf_bound(VkCommandBuffer cb, uint32_t first, uint32_t nvert, uint3
                                     s, nvert, first, (unsigned long long)vsh->key, (unsigned long long)(n - sz), (unsigned long long)sz);
     }
 }
+static void vbuf_bound_cap(gd_entry_t *e, uint32_t first, uint32_t nvert, uint32_t binst, uint32_t inst) {
+    vkshader_t *vsh = S.sh[0]; if (!g_vbound || !vsh || !nvert || (dbg_draw() & 2) || g_var_now == 5) return;
+    uint32_t in_mask = vsh->local[0], int_mask = vsh->local[1] | vsh->local[2], sint_mask = vsh->local[1]; uint64_t need[16] = {0};
+    for (int loc = 0; loc < 16; loc++) {
+        if (!(in_mask >> loc & 1)) continue;
+        va_st a; memcpy(&a, &S.vattr[loc], 4);
+        if (a.stream >= 16) continue;
+        if (!a.fmt || !S.vbuf[a.stream].address) continue;
+        VkFormat f = vertex_format(a.fmt, int_mask >> loc & 1, sint_mask >> loc & 1); if (f == VK_FORMAT_UNDEFINED) continue;
+        uint32_t s = a.stream, st = S.vstream[s].stride, dv = S.vstream[s].divisor;
+        uint64_t last = !st ? 0 : dv ? binst + (inst - 1) / dv : (uint64_t)first + nvert - 1, en = last * st + a.offset + vfmt_bytes(f);
+        if (en > need[s]) need[s] = en;
+    }
+    for (uint32_t s = 0; s < 16; s++) {
+        uint64_t n = need[s], sz = S.vbuf[s].size; if (n <= sz || !sz || n > (16u << 20)) continue;
+        VkBuffer b; VkDeviceSize o; uint8_t *p = vk_scratch(n, 16, &b, &o);
+        vk_ubd_read(S.vbuf[s].address, sz, p); memset(p + sz, 0, (size_t)(n - sz));
+        if (e) { for (uint32_t i = 0; i < e->nbind; i++) if (e->bind_slot[i] == s) { e->vb[i] = b; e->vo[i] = o; } }
+    }
+}
+static void gbuf_defer_flush(VkCommandBuffer cb) {
+    if (!g_gd_n) return;
+    static int gd_logs;
+    if (gd_logs++ < 8)
+        VKLOG("GBUF_DEFER flushed %u draws (pass %d %ux%u omit=%#x active=%#x)",
+              g_gd_n, g_sub_pass - 1, S.pass_w, S.pass_h, g_gd_pass.omit_mask | g_gd_pass.hint_omit_mask, g_gd_pass.active_mask);
+    g_bc_stale = 1; S.bound_pipe = VK_NULL_HANDLE;
+    uint32_t maxbind = V.props.limits.maxVertexInputBindings < 16 ? V.props.limits.maxVertexInputBindings : 16;
+    for (uint32_t idx = 0; idx < g_gd_n; idx++) {
+        const gd_entry_t *e = &g_gd[idx];
+        int fresh = bc_fresh();
+        if (e->pipe != S.bound_pipe) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, e->pipe); S.bound_pipe = e->pipe; }
+        if (!BC_SAME(vp, e->vp)) { vkCmdSetViewport(cb, 0, 1, &e->vp); g_bc.vp = e->vp; }
+        if (!BC_SAME(sc, e->sc)) { vkCmdSetScissor(cb, 0, 1, &e->sc); g_bc.sc = e->sc; }
+        if (!BC_SAME(bc, e->bc)) { vkCmdSetBlendConstants(cb, e->bc); memcpy(g_bc.bc, e->bc, sizeof g_bc.bc); }
+        if (!BC_SAME(sm, e->sm)) { vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)e->sm[0]); vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, (uint32_t)e->sm[1]); memcpy(g_bc.sm, e->sm, sizeof g_bc.sm); }
+        if (!BC_SAME(sw, e->sw)) { vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)e->sw[0]); vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, (uint32_t)e->sw[1]); memcpy(g_bc.sw, e->sw, sizeof g_bc.sw); }
+        if (!BC_SAME(sr, e->sr)) { vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)e->sr[0]); vkCmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, (uint32_t)e->sr[1]); memcpy(g_bc.sr, e->sr, sizeof g_bc.sr); }
+        if (!BC_SAME(po, e->po)) { vkCmdSetDepthBias(cb, e->po.units, e->po.clamp, e->po.factor); g_bc.po = e->po; }
+        if (fresh || g_bc.line != e->lw) { vkCmdSetLineWidth(cb, e->lw); g_bc.line = e->lw; }
+        if (e->has_db && (fresh || g_bc.db[0] != e->db[0] || g_bc.db[1] != e->db[1])) { vkCmdSetDepthBounds(cb, e->db[0], e->db[1]); g_bc.db[0] = e->db[0]; g_bc.db[1] = e->db[1]; }
+        const uint32_t *dall = g_gd_dofs + e->dof_base;
+        if (g_setsplit && !fresh && g_bc.lay == e->lay && g_bc.nsets == e->nsets && g_bc.ndofs == e->ndofs) {
+            int lo = -1, hi = -1;
+            for (uint32_t i = 0; i < e->nsets; i++) if (g_bc.sets[i] != e->sets[i] || memcmp(g_bc.dofs + e->at[i], dall + e->at[i], sizeof *dall * (e->at[i + 1] - e->at[i]))) { if (lo < 0) lo = (int)i; hi = (int)i; }
+            if (lo >= 0) { for (int i = lo; i <= hi; i++) vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, e->lay, (uint32_t)i, 1, e->sets + i, e->at[i + 1] - e->at[i], dall + e->at[i]);
+                memcpy(g_bc.sets + lo, e->sets + lo, sizeof *e->sets * (size_t)(hi - lo + 1)); memcpy(g_bc.dofs + e->at[lo], dall + e->at[lo], sizeof *dall * (e->at[hi + 1] - e->at[lo])); }
+        } else if (fresh || g_bc.lay != e->lay || g_bc.nsets != e->nsets || g_bc.ndofs != e->ndofs || memcmp(g_bc.sets, e->sets, sizeof *e->sets * e->nsets) || (e->ndofs && memcmp(g_bc.dofs, dall, sizeof *dall * e->ndofs))) {
+            for (uint32_t i = 0; i < e->nsets; i++) vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, e->lay, i, 1, e->sets + i, e->at[i + 1] - e->at[i], dall + e->at[i]);
+            g_bc.lay = e->lay; g_bc.nsets = e->nsets; g_bc.ndofs = e->ndofs; memcpy(g_bc.sets, e->sets, sizeof *e->sets * e->nsets); if (e->ndofs) memcpy(g_bc.dofs, dall, sizeof *dall * e->ndofs);
+        }
+        for (uint32_t i = 0; i < e->nbind; i++) {
+            uint32_t b = e->bind_slot[i];
+            if (b < maxbind && (fresh || g_bc.vb[b] != e->vb[i] || g_bc.vo[b] != e->vo[i])) {
+                vkCmdBindVertexBuffers(cb, b, 1, &e->vb[i], &e->vo[i]); g_bc.vb[b] = e->vb[i]; g_bc.vo[b] = e->vo[i];
+            }
+        }
+        if (e->indexed) {
+            bc_index(cb, e->ib, e->io, e->it);
+            vkCmdDrawIndexed(cb, e->count, e->inst, 0, e->voff, e->first_inst);
+        } else {
+            vkCmdDraw(cb, e->count, e->inst, e->first, e->first_inst);
+        }
+    }
+    g_gd_n = 0; g_gd_dofs_n = 0; g_bc_stale = 1; S.bound_pipe = VK_NULL_HANDLE;
+}
 static void draw(const p_draw *d) {
     if (P_sp_capture && P_nsp < 16) { P_sp[P_nsp].idxed = 0; P_sp[P_nsp].d = *d; P_nsp++; }
     if (d->mdi_cnt) VKRED_ONCE(52, "multi-draw indirect with a count: drawn once");
@@ -3364,7 +3573,9 @@ static void draw(const p_draw *d) {
     // before prepare_draw, whose driver segment carries it (c0 + 0x644): set after it, each draw's segment had the draw before's. An indirect draw's is in GPU memory: 0
     g_draw_binst = d->ind ? 0 : (uint32_t)d->base_instance;
     int exp_qs = (prim == 8 && !d->ind);
-    if (!prepare_draw((prim == 7 || exp_qs) ? 4 : prim, prim == 7 || exp_qs)) return;
+    g_gd_req_ind = d->ind != 0; g_gd_req_tf = (g_tf_on && V.has_xfb && S.sh[0] && S.sh[0]->xfb && g_xfb_on);
+    int prep = prepare_draw((prim == 7 || exp_qs) ? 4 : prim, prim == 7 || exp_qs);
+    if (!prep) return;
     VkCommandBuffer cb = vk_cmd();
     int g_ok = draw_allowed(); if (g_ok == 2 || (g_tracing && g_x_tracepass >= 0)) trace_draw("draw", d->prim, (uint32_t)d->count, (uint32_t)d->instances, -1);
     if (g_tracing && g_x_tracepass >= 0 && !d->ind && S.vbuf[0].address) {   // the first vertices stream 0 gives the draw (with the deferred updates), every word as a float
@@ -3377,6 +3588,27 @@ static void draw(const p_draw *d) {
     uint32_t inst = d->instances ? (uint32_t)d->instances : 1;
     { static int n; if (n < 12 && (d->ind || (uint32_t)d->count > (1u << 20) || inst > (1u << 16))) { n++;
         VKLOG("unusual draw: count %u instances %u indirect %#llx prim %d first %d", (unsigned)d->count, inst, (unsigned long long)d->ind, d->prim, d->first); } }
+    if (prep == 2) {
+        if (!g_ok || (dbg_draw() & 1)) return;
+        if (prim == 7) {
+            uint32_t nq = (uint32_t)d->count / 4; if (!nq) return;
+            vbuf_bound_cap(&g_gd_cap, (uint32_t)d->first, nq * 4, (uint32_t)d->base_instance, inst);
+            g_gd_cap.indexed = 1; g_gd_cap.ib = quad_index_buffer(&nq); g_gd_cap.io = 0; g_gd_cap.it = VK_INDEX_TYPE_UINT32;
+            g_gd_cap.count = nq * 6; g_gd_cap.inst = inst; g_gd_cap.voff = d->first; g_gd_cap.first_inst = (uint32_t)d->base_instance;
+        } else if (exp_qs) {
+            VkBuffer qb; VkDeviceSize qo;
+            int n = quad_strip_indices((uint32_t)d->count, NULL, 2, (uint32_t)d->first, 0, &qb, &qo); if (!n) return;
+            vbuf_bound_cap(&g_gd_cap, (uint32_t)d->first, (uint32_t)d->count, (uint32_t)d->base_instance, inst);
+            g_gd_cap.indexed = 1; g_gd_cap.ib = qb; g_gd_cap.io = qo; g_gd_cap.it = VK_INDEX_TYPE_UINT32;
+            g_gd_cap.count = (uint32_t)n; g_gd_cap.inst = inst; g_gd_cap.voff = 0; g_gd_cap.first_inst = (uint32_t)d->base_instance;
+        } else {
+            if (prim == 2) VKRED_ONCE(54, "line loops drawn as line strips");
+            vbuf_bound_cap(&g_gd_cap, (uint32_t)d->first, (uint32_t)d->count, (uint32_t)d->base_instance, inst);
+            g_gd_cap.indexed = 0; g_gd_cap.count = (uint32_t)d->count; g_gd_cap.inst = inst; g_gd_cap.first = (uint32_t)d->first; g_gd_cap.first_inst = (uint32_t)d->base_instance;
+        }
+        g_gd[g_gd_n++] = g_gd_cap;
+        return;
+    }
     if (d->ind) {
         VkBuffer b; VkDeviceSize o;
         if (g_tf_on && S.sh[0] && S.sh[0]->xfb) VKRED_ONCE(84, "indirect draw under transform feedback: not captured");
@@ -3408,7 +3640,9 @@ static void draw_idx(const p_draw_idx *d) {
     int prim = d->prim;
     g_draw_binst = d->ind ? 0 : (uint32_t)d->base_instance;   // before prepare_draw (see draw)
     int exp_qs = (prim == 8 && !d->ind);
-    if (!prepare_draw((prim == 7 || exp_qs) ? 4 : prim, 1)) return;
+    g_gd_req_ind = d->ind != 0; g_gd_req_tf = (g_tf_on && V.has_xfb && S.sh[0] && S.sh[0]->xfb && g_xfb_on);
+    int prep = prepare_draw((prim == 7 || exp_qs) ? 4 : prim, 1);
+    if (!prep) return;
     VkCommandBuffer cb = vk_cmd();
     int g_ok = draw_allowed(); if (g_ok == 2 || (g_tracing && g_x_tracepass >= 0)) trace_draw("indexed draw", d->prim, (uint32_t)d->count, (uint32_t)d->instances, d->itype);
     if (g_var_now == 11) g_ok = 0;
@@ -3416,6 +3650,32 @@ static void draw_idx(const p_draw_idx *d) {
     uint32_t isz = d->itype == 0 ? 1 : d->itype == 1 ? 2 : 4;
     VkBuffer ib; VkDeviceSize io;
     if (!vk_buf_at(d->ibuf, 1, &ib, &io)) { VKRED_ONCE(56, "index buffer outside the memory pools"); return; }
+    if (prep == 2) {
+        if (!g_ok || (dbg_draw() & 1)) return;
+        uint32_t inst = d->instances ? (uint32_t)d->instances : 1;
+        if (prim == 7) {
+            VkBuffer b; VkDeviceSize o; int n = quad_indices((uint32_t)d->count, (const uint8_t *)(uintptr_t)d->ibuf, d->itype, 0, &b, &o); if (!n) return;
+            g_gd_cap.indexed = 1; g_gd_cap.ib = b; g_gd_cap.io = o; g_gd_cap.it = VK_INDEX_TYPE_UINT32;
+            g_gd_cap.count = (uint32_t)n; g_gd_cap.inst = inst; g_gd_cap.voff = d->base_vertex; g_gd_cap.first_inst = (uint32_t)d->base_instance;
+        } else if (exp_qs) {
+            VkBuffer b; VkDeviceSize o; int n = quad_strip_indices((uint32_t)d->count, (const uint8_t *)(uintptr_t)d->ibuf, d->itype, 0, S.prim_restart, &b, &o); if (!n) return;
+            g_gd_cap.indexed = 1; g_gd_cap.ib = b; g_gd_cap.io = o; g_gd_cap.it = VK_INDEX_TYPE_UINT32;
+            g_gd_cap.count = (uint32_t)n; g_gd_cap.inst = inst; g_gd_cap.voff = d->base_vertex; g_gd_cap.first_inst = (uint32_t)d->base_instance;
+        } else {
+            if (d->itype == 0 && !V.has_u8) {
+                uint32_t cnt = (uint32_t)d->count;
+                const uint8_t *src = (const uint8_t *)(uintptr_t)d->ibuf;
+                uint16_t *w = vk_scratch((VkDeviceSize)cnt * 2, 2, &ib, &io);
+                for (uint32_t i = 0; i < cnt; i++) w[i] = src[i];
+                it = VK_INDEX_TYPE_UINT16; isz = 2;
+            }
+            if (io % isz) { VKRED_ONCE(57, "index buffer offset not aligned to its index size"); return; }
+            g_gd_cap.indexed = 1; g_gd_cap.ib = ib; g_gd_cap.io = io; g_gd_cap.it = it;
+            g_gd_cap.count = (uint32_t)d->count; g_gd_cap.inst = inst; g_gd_cap.voff = d->base_vertex; g_gd_cap.first_inst = (uint32_t)d->base_instance;
+        }
+        g_gd[g_gd_n++] = g_gd_cap;
+        return;
+    }
     if (g_ubolog_key && S.sh[0] && S.sh[0]->key == g_ubolog_key && g_ubolog_n > 0) {   // DM_VK_UBO_LOG: the index data the draw reads (CPU view at replay)
         const uint8_t *ix = (const uint8_t *)(uintptr_t)d->ibuf; uint64_t h = 1469598103934665603ull; uint32_t mn = ~0u, mx = 0;
         for (uint32_t i = 0; i < (uint32_t)d->count; i++) { uint32_t v = isz == 1 ? ix[i] : isz == 2 ? ((const uint16_t *)ix)[i] : ((const uint32_t *)ix)[i]; h = (h ^ v) * 1099511628211ull; if (v < mn) mn = v; if (v > mx) mx = v; }
@@ -3946,6 +4206,7 @@ static void set_rt(const p_set_rt *r, const uint8_t *next_p) {
     (void)next_p;
     if (S.pass_open && !g_x_nokeep && rt_same(r)) {
 #if defined(DM_OHOS)
+        if ((S.rt_depth_hidden || S.rt_col_hidden) && g_gd_n && S.pass_open == 1) gbuf_defer_flush(vk_cmd());
         S.rt_depth_hidden = 0;
         S.rt_col_hidden = 0;
 #endif
@@ -3959,8 +4220,10 @@ static void set_rt(const p_set_rt *r, const uint8_t *next_p) {
         uint8_t hidden = 0;
         int hd = r->depth != NULL && r->depth->magic == MAGIC('T', 'E', 'X', 0);
         if (rt_colors_subset(r, &hidden) && (rt_depth_same(r) || (S.rt_has_dep && !hd))) {
+            uint8_t new_dh = (S.rt_has_dep && !hd) ? 1 : 0;
+            if ((hidden != S.rt_col_hidden || new_dh != S.rt_depth_hidden) && g_gd_n && S.pass_open == 1) gbuf_defer_flush(vk_cmd());
             S.rt_col_hidden = hidden;
-            S.rt_depth_hidden = (S.rt_has_dep && !hd) ? 1 : 0;
+            S.rt_depth_hidden = new_dh;
             g_vkst.rt_kept++;
             return;
         }
