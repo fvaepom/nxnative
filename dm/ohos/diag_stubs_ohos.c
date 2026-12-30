@@ -13,3 +13,7 @@ void dm_diag_samplers_start(void) {
     if (atomic_exchange(&once, 1)) return;
     // no samplers on this platform: DM_MEMSTAT / DM_THRCPU stay off
 }
+
+void dm_sysprof_start(void) {
+    // no IOReport sysprof sampler on this platform: DM_SYSPROF stays off
+}

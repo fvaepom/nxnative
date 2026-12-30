@@ -7,6 +7,9 @@
 #include <malloc.h>
 #endif
 #include "gfx_vk.h"
+#include "dmsh_abi.h"
+#include "nvn_primitive.h"
+#include "nvn_dbnd.h"
 #include "nvn_hmap.h"
 #include <math.h>
 #include <stdbool.h>
@@ -53,7 +56,11 @@ static struct {
     uint8_t dup_prefer;    // preferred attached slots when S.rt_col aliases one subresource at several colour slots (upstream nvn_mtl.m rt_dup_omit)
     uint8_t dup_omit;      // bitmask of colour slots omitted as exact-subresource duplicates in the open pass
     int tex_base, samp_base;
+    p_depth_bounds dbnd;
+    float line_width;
 } S;
+static int dbnd_hw_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_DBND"); on = e ? atoi(e) != 0 : (V.has_depth_bounds && V.props.vendorID != 0x19e5u); } return on; }
+static int wline_hw_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_WLINE"); on = e ? atoi(e) != 0 : V.has_wide_lines; } return on; }
 static p_tf_bind g_tf[4]; static uint64_t g_tf_off[4]; static int g_tf_on, g_tf_in_pass; static uint32_t g_tf_verts;   // transform feedback: buffers, bytes written into each, capture on, a capture in the open pass (xfb_begin), vertices captured since Begin
 static int g_depth_zero = 1, g_lower_left;
 void mtl_set_depth_zero(int on) { g_depth_zero = on; }
@@ -115,8 +122,8 @@ static int g_x_rtmaxcol;   // DM_VK_RT_MAXCOL (live): colour slots at/above this
 // mode 8 (default on Maleoon 0x19e5): the fog pass renders with the aliased slot dropped (five colour attachments, which the Maleoon tile store handles), then a
 // second one-attachment pass re-runs the captured draws writing only that slot, so its true store lands (a layer copy would be wrong: the shader writes different data per layer).
 static struct { int idxed; p_draw d; p_draw_idx di; } P_sp[16]; static int P_nsp, P_sp_capture, P_sp_owe, P_sp_slot;
-static int g_x_fsoutmask;   // DM_VK_FS_OUT_MASK=1: diagnostic, disable writes to locations absent from the fragment shader
-static int g_skip_coarse_zpre;   // DM_VK_SKIP_COARSE_ZPRE (live, default 1 on Maleoon): skip coarse biased depth-only pre-passes in colour passes
+static int g_x_fsoutmask = 1;   // DM_VK_FS_OUT_MASK=0 (live, A/B): disable zeroing wmask/blend on attachment slots the fragment shader does not declare (upstream nvn_mtl.m:20218)
+static int g_skip_coarse_zpre;   // DM_VK_SKIP_COARSE_ZPRE (live, default 1 only on older Maleoon drivers < 0x4916ea83): skip coarse biased depth-only pre-passes in colour passes
 #if defined(DM_OHOS)
 static int g_rt_sub_depth;       // DM_VK_RT_SUB_DEPTH (live, default 1 on Maleoon): continue TBDR render pass across [C, D] -> [C] -> [C, D] / MRT subsets
 static int g_cs_hoist;           // DM_VK_CS_HOIST (live, default 1 on Maleoon): hoist RT-disjoint compute dispatches ahead of render pass open
@@ -220,8 +227,10 @@ static void x_read(void) {
     g_x_rtalias = (e = getenv("DM_VK_RT_ALIAS")) ? atoi(e) : 1;
     g_x_rtaliasfmt = (e = getenv("DM_VK_RT_ALIAS_FMT")) ? atoi(e) : 0;
     g_x_rtmaxcol = (e = getenv("DM_VK_RT_MAXCOL")) ? atoi(e) : 0;
-    g_x_fsoutmask = (e = getenv("DM_VK_FS_OUT_MASK")) && atoi(e);
-    g_skip_coarse_zpre = (e = getenv("DM_VK_SKIP_COARSE_ZPRE")) ? atoi(e) : (V.props.vendorID == 0x19e5u ? 1 : 0);
+    g_x_fsoutmask = !((e = getenv("DM_VK_FS_OUT_MASK")) && !atoi(e));
+    // Driver 0x4916ea83+ no longer shows the black cliff patches from e2cbb1ed5, and skipping BotW's
+    // coarse terrain z-prepass (362679b14007e5cc) lets occluded emissive draws leak into target 5.
+    g_skip_coarse_zpre = (e = getenv("DM_VK_SKIP_COARSE_ZPRE")) ? atoi(e) : (V.props.vendorID == 0x19e5u && V.props.driverVersion < 0x4916ea83u ? 1 : 0);
 #if defined(DM_OHOS)
     g_rt_sub_depth = (e = getenv("DM_VK_RT_SUB_DEPTH")) ? atoi(e) : (V.props.vendorID == 0x19e5u ? 1 : 0);
     g_cs_hoist = (e = getenv("DM_VK_CS_HOIST")) ? atoi(e) : (V.props.vendorID == 0x19e5u ? 1 : 0);
@@ -265,6 +274,9 @@ static struct { VkImage img; VkDeviceMemory mem; VkImageView view; VkFormat fmt;
 static int P_nfb_cache;
 static struct { vkimg_t *im; VkImage img; VkImageView view; } P_fb[8];
 static int P_nfb;
+#endif
+#if defined(DM_OHOS)
+int vk_pass_is_open(void) { return S.pass_open != 0; }
 #endif
 void vk_exec_reset(void) {   // a new submission: NVN state does not carry over between command buffers, the replay starts from the defaults
     static int inited; if (!inited) { inited = 1; state_reset(); crash_add_note_hook(build_dump); prewarm_start(); compute_warm_start(); }
@@ -407,12 +419,60 @@ void vk_lrz_forget(vkimg_t *im) {
 #endif
 }   // an image dropped (gfx_vk_tex.c img_drop)
 // 0: no pass could be begun (no render pass or framebuffer, and no dynamic rendering to fall back on): the caller records nothing that needs one
+// RGB9E5Float stores R, G, B with one shared 5-bit exponent and no alpha channel: map partial masks to whole write or none (upstream 9404c516c).
+static inline uint32_t vk_col_write_mask(uint32_t fmt, uint32_t m) {
+    if (fmt == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) return (m & 0x7u) ? 0xfu : 0u;
+    return m & 0xfu;
+}
+static inline int col_clear_bits_eq(const VkClearColorValue *a, const uint32_t b[4]) {
+    return !memcmp(a->uint32, b, 16);
+}
+static inline void img_col_dirty(vkimg_t *im) { if (im) im->col_clean_valid = 0; }
+// Upstream 1c623e9c0: skip marking stencil dirty when neither face can actually change stored stencil bits.
+static inline int stencil_face_may_write(unsigned func, unsigned sfail, unsigned zfail, unsigned zpass, unsigned wmask, unsigned rmask, int dt) {
+    if (!wmask) return 0;
+    if (func == 1) return sfail != 1;   // NEVER: only sfail runs (1 == KEEP)
+    if (func == 8 && !dt) return zpass != 1;   // ALWAYS without depth test: only zpass runs
+    if (func == 3) {   // EQUAL: pass writes match ref under rmask; fail is sfail
+        int fail_w = sfail != 1;
+        int zfail_w = zfail != 1;
+        int pass_w = zpass != 1 && !(zpass == 3 && (wmask & ~rmask) == 0);   // REPLACE (3) with wmask subset of rmask is a no-op on EQUAL
+        return fail_w || zfail_w || pass_w;
+    }
+    return sfail != 1 || zfail != 1 || zpass != 1;
+}
+static inline int stencil_draw_may_write(int dt) {
+    return stencil_face_may_write(S.ds.sf_f, S.ds.fail_f, S.ds.zfail_f, S.ds.zpass_f, (unsigned)S.swmask[0], (unsigned)S.smask[0], dt) ||
+           stencil_face_may_write(S.ds.sf_b, S.ds.fail_b, S.ds.zfail_b, S.ds.zpass_b, (unsigned)S.swmask[1], (unsigned)S.smask[1], dt);
+}
 static int pass_commit(void) {
     if (S.pass_open != 2) return S.pass_open == 1;
     vkimg_t *dim = S.daspect ? P_att[8].im : NULL;
     if (g_lrz_touch && dim && g_lrz_prev && g_lrz_prev != dim) lrz_touch(g_lrz_prev, 1);
     if (dim) g_lrz_prev = dim;
     if (g_lrz_touch && dim && P_da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) lrz_touch(dim, 0);
+    if (dim) {
+        if (dim->levels == 1 && dim->layers == 1) {
+            if (P_da.imageView && P_da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+                dim->ds_clean_mask |= 1u; dim->ds_clean_d = P_da.clearValue.depthStencil.depth;
+            }
+            if (P_sa.imageView && P_sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+                dim->ds_clean_mask |= 2u; dim->ds_clean_s = P_sa.clearValue.depthStencil.stencil;
+            }
+        } else {
+            dim->ds_clean_mask = 0;
+        }
+    }
+    for (uint32_t i = 0; i < P_ri.colorAttachmentCount && i < 8; i++) {
+        vkimg_t *im = P_att[i].im;
+        if (!im || !P_ca[i].imageView) continue;
+        if (P_ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && im == P_att[i].oim && im->levels == 1 && im->layers == 1) {
+            im->col_clean_valid = 1;
+            memcpy(im->col_clean_val, P_ca[i].clearValue.color.uint32, 16);
+        } else if (im->levels != 1 || im->layers != 1) {
+            im->col_clean_valid = 0;
+        }
+    }
 #if defined(DM_OHOS)
     for (uint32_t i = 0; i < P_ri.colorAttachmentCount; i++) {
         vkimg_t *oim = P_att[i].oim;
@@ -727,6 +787,7 @@ void vk_end_pass(void) {
         if (P_nalias) {   // the aliased slots' stores land on their layer now, before anything samples or dumps it
             VkCommandBuffer cb = vk_cmd(); vk_img_barrier_all(cb);
             for (int k = 0; k < P_nalias; k++) {
+                img_col_dirty(P_alias[k].dst);
                 if (P_alias[k].fmt != P_alias[k].dst->fmt) {
                     VkFormatProperties sf, df; vkGetPhysicalDeviceFormatProperties(V.pd, (VkFormat)P_alias[k].fmt, &sf); vkGetPhysicalDeviceFormatProperties(V.pd, P_alias[k].dst->fmt, &df);
                     if (!(sf.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !(df.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
@@ -746,6 +807,7 @@ void vk_end_pass(void) {
         if (P_ndupcopy) {   // mode 6: land the dropped dup slots' layers from their owners' layers, before anything samples or dumps them
             VkCommandBuffer cb = vk_cmd(); vk_img_barrier_all(cb);
             for (int k = 0; k < P_ndupcopy; k++) {
+                img_col_dirty(P_dupcopy[k].im);
                 VkImageCopy r = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, P_dupcopy[k].src_ly, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, P_dupcopy[k].dst_ly, 1}, {0, 0, 0}, {P_dupcopy[k].w, P_dupcopy[k].h, 1}};
                 vkCmdCopyImage(cb, P_dupcopy[k].im->img, VK_IMAGE_LAYOUT_GENERAL, P_dupcopy[k].im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
             }
@@ -1036,27 +1098,33 @@ static VkRect2D scissor_rect(void) {
     if (x1 < x) x1 = x; if (y1 < y) y1 = y;
     return (VkRect2D){{x, y}, {(uint32_t)(x1 - x), (uint32_t)(y1 - y)}};
 }
-// A clear of some channels only (NVN's ClearColor mask): vkCmdClearAttachments writes every channel, so it is a draw of dm/android/shaders/maskclear.* with the mask as
-// the colour write mask, cut to the clear's rectangle by the scissor. Paper Mario: The Thousand-Year Door clears alpha alone (mask 0x8) over a rectangle of its scene
-// target when Mario comes out of the water: cleared in full, the floor and water there went black for a frame. One pipeline per pass layout and mask, for attachment 0
+// A clear of some channels / MRT slot (NVN's ClearColor mask): vkCmdClearAttachments writes every channel, so it is a draw of dm/gfx/vk/shaders/maskclear.* with the mask as
+// the colour write mask, cut to the clear's rectangle by the scissor. Supports MRT slots 0..7 and float / uint / int attachments (matching clear.metal).
 #include "maskclear_vert.spv.h"
 #include "maskclear_frag.spv.h"
-typedef struct { uint32_t ncol, cfmt[8], dfmt, samples, mask; } mckey;
-static struct { VkPipelineLayout pl; VkShaderModule vs, fs; int bad; mckey k[32]; VkPipeline p[32]; int n; } g_mc;
-static VkPipeline mc_pipeline(uint32_t mask) {
+#include "maskclear_u_frag.spv.h"
+#include "maskclear_i_frag.spv.h"
+typedef struct { uint32_t ncol, cfmt[8], dfmt, samples, mask, idx, kind; } mckey;
+static struct { VkPipelineLayout pl; VkShaderModule vs, fs[3]; int bad; mckey k[64]; VkPipeline p[64]; int n; } g_mc;
+static VkPipeline mc_pipeline(uint32_t idx, uint32_t kind, uint32_t mask) {
+    if (idx >= 8 || kind >= 3) return VK_NULL_HANDLE;
     mckey k; memset(&k, 0, sizeof k); k.ncol = (uint32_t)S.ncol; for (int i = 0; i < S.ncol && i < 8; i++) k.cfmt[i] = (uint32_t)S.cfmt[i];
-    k.dfmt = (uint32_t)S.dfmt; k.samples = S.samples ? S.samples : 1; k.mask = mask;
+    k.dfmt = (uint32_t)S.dfmt; k.samples = S.samples ? S.samples : 1; k.mask = mask; k.idx = idx; k.kind = kind;
     for (int i = 0; i < g_mc.n; i++) if (!memcmp(&g_mc.k[i], &k, sizeof k)) return g_mc.p[i];
-    if (g_mc.bad || g_mc.n == 32) return VK_NULL_HANDLE;
+    if (g_mc.bad || g_mc.n == 64) return VK_NULL_HANDLE;
     if (!g_mc.pl) {
-        VkPushConstantRange pr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+        VkPushConstantRange pr = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 20};
         VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 0, NULL, 1, &pr};
-        VkShaderModuleCreateInfo vi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof maskclear_vert_spv, maskclear_vert_spv}, fi = vi;
-        fi.codeSize = sizeof maskclear_frag_spv; fi.pCode = maskclear_frag_spv;
-        if (vkCreatePipelineLayout(V.dev, &li, NULL, &g_mc.pl) || vkCreateShaderModule(V.dev, &vi, NULL, &g_mc.vs) || vkCreateShaderModule(V.dev, &fi, NULL, &g_mc.fs)) { g_mc.bad = 1; return VK_NULL_HANDLE; }
+        VkShaderModuleCreateInfo vi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof maskclear_vert_spv, maskclear_vert_spv};
+        VkShaderModuleCreateInfo fi0 = vi; fi0.codeSize = sizeof maskclear_frag_spv; fi0.pCode = maskclear_frag_spv;
+        VkShaderModuleCreateInfo fi1 = vi; fi1.codeSize = sizeof maskclear_u_frag_spv; fi1.pCode = maskclear_u_frag_spv;
+        VkShaderModuleCreateInfo fi2 = vi; fi2.codeSize = sizeof maskclear_i_frag_spv; fi2.pCode = maskclear_i_frag_spv;
+        if (vkCreatePipelineLayout(V.dev, &li, NULL, &g_mc.pl) || vkCreateShaderModule(V.dev, &vi, NULL, &g_mc.vs) ||
+            vkCreateShaderModule(V.dev, &fi0, NULL, &g_mc.fs[0]) || vkCreateShaderModule(V.dev, &fi1, NULL, &g_mc.fs[1]) ||
+            vkCreateShaderModule(V.dev, &fi2, NULL, &g_mc.fs[2])) { g_mc.bad = 1; return VK_NULL_HANDLE; }
     }
     VkPipelineShaderStageCreateInfo ss[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, g_mc.vs, "main", NULL},
-                                             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, g_mc.fs, "main", NULL}};
+                                             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, g_mc.fs[kind], "main", NULL}};
     VkPipelineVertexInputStateCreateInfo vin = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 0};
     VkPipelineViewportStateCreateInfo vs = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, NULL, 1, NULL};
@@ -1064,7 +1132,7 @@ static VkPipeline mc_pipeline(uint32_t mask) {
     VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, NULL, 0, (VkSampleCountFlagBits)k.samples, 0, 0, NULL, 0, 0};
     VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     VkPipelineColorBlendAttachmentState cba[8]; memset(cba, 0, sizeof cba);
-    cba[0].colorWriteMask = mask & 0xf;   // NVN's mask bits R G B A are Vulkan's
+    if (idx < k.ncol) cba[idx].colorWriteMask = vk_col_write_mask(k.cfmt[idx], mask);   // NVN's mask bits R G B A are Vulkan's; RGB9E5Float requires whole or none
     VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, NULL, 0, 0, 0, k.ncol, cba, {0, 0, 0, 0}};
     VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 2, dyn};
@@ -1079,15 +1147,21 @@ static VkPipeline mc_pipeline(uint32_t mask) {
 }
 static int g_bc_stale;
 static int clear_masked(const p_clear_color *c, VkRect2D r) {   // 1 = done
+    if (c->index < 0 || c->index >= 8 || c->index >= S.ncol) return 0;
     const vkfmt_t *f = vk_fmt(S.rt_col[c->index].d.format);
-    if (c->index != 0 || (f && f->is_int)) return 0;
-    VkPipeline p = mc_pipeline(c->mask); if (!p) return 0;
+    uint32_t kind = (f && f->is_sint) ? 2u : (f && f->is_int) ? 1u : 0u;
+    VkPipeline p = mc_pipeline((uint32_t)c->index, kind, c->mask); if (!p) return 0;
     if (!pass_commit()) return 1;
+    static int mc_log;
+    if (mc_log++ < 8) VKLOG("clear_masked: idx=%d kind=%u mask=%#x ncol=%d rect=%d,%d %ux%u", c->index, kind, c->mask, S.ncol, r.offset.x, r.offset.y, r.extent.width, r.extent.height);
     VkCommandBuffer cb = vk_cmd();
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); S.bound_pipe = VK_NULL_HANDLE;
     VkViewport vp = {0, 0, (float)S.pass_w, (float)S.pass_h, 0, 1}; vkCmdSetViewport(cb, 0, 1, &vp); vkCmdSetScissor(cb, 0, 1, &r);
-    vkCmdPushConstants(cb, g_mc.pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, c->rgba);
+    uint8_t pc[20]; memcpy(pc, c->rgba, 16); memset(pc + 16, 0, 4);
+    vkCmdPushConstants(cb, g_mc.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 20, pc);
     vkCmdDraw(cb, 3, 1, 0, 0);
+    img_col_dirty(P_att[c->index].im);
+    img_col_dirty(P_att[c->index].oim);
     g_bc_stale = 1;   // the next draw sets its viewport, scissor and bindings again (bc_fresh)
     return 1;
 }
@@ -1118,6 +1192,11 @@ static void clear_color(const p_clear_color *c) {
     const vkfmt_t *f = vk_fmt(S.rt_col[c->index].d.format);
     if (f && f->is_int) for (int i = 0; i < 4; i++) { if (f->is_sint) a.clearValue.color.int32[i] = (int32_t)c->rgba[i]; else a.clearValue.color.uint32[i] = c->rgba[i] > 0 ? (uint32_t)c->rgba[i] : 0; }
     VkClearRect r = {scissor_rect(), 0, 1};
+    vkimg_t *cim = P_att[c->index].im;
+    if ((c->mask & 0xf) == 0xf && cim && cim == P_att[c->index].oim && cim->levels == 1 && cim->layers == 1 && pass_whole(r.rect)) {
+        if (S.pass_open == 2 && P_ca[c->index].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && col_clear_bits_eq(&a.clearValue.color, P_ca[c->index].clearValue.color.uint32)) return;
+        if (cim->col_clean_valid && col_clear_bits_eq(&a.clearValue.color, cim->col_clean_val) && P_ca[c->index].loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR) return;
+    }
     if (S.pass_open == 2 && (c->mask & 0xf) == 0xf && pass_whole(r.rect)) {   // the whole attachment before any draw: its load op
 #if defined(DM_OHOS)
         // Maleoon 910 (0x19e5) ignores clearValue.a (zeros alpha) when ClearColor(rgba) is folded into
@@ -1143,13 +1222,28 @@ static void clear_color(const p_clear_color *c) {
             vk_img_barrier_all(cb);
             vkCmdClearColorImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &a.clearValue.color, 1, &rg);
             vk_img_barrier_all(cb);
+            if (im == P_att[c->index].oim && im->levels == 1 && im->layers == 1) {
+                im->col_clean_valid = 1;
+                memcpy(im->col_clean_val, a.clearValue.color.uint32, 16);
+            } else {
+                img_col_dirty(im);
+            }
             return;
         }
 #endif
         P_ca[c->index].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; P_ca[c->index].clearValue.color = a.clearValue.color; P_cleared = 1; g_vkst.folded++; return;
     }
     if (!pass_commit()) return;
-    if (r.rect.extent.width && r.rect.extent.height) vkCmdClearAttachments(vk_cmd(), 1, &a, 1, &r);
+    if (r.rect.extent.width && r.rect.extent.height) {
+        vkCmdClearAttachments(vk_cmd(), 1, &a, 1, &r);
+        if (cim && cim == P_att[c->index].oim && cim->levels == 1 && cim->layers == 1 && (c->mask & 0xf) == 0xf && pass_whole(r.rect)) {
+            cim->col_clean_valid = 1;
+            memcpy(cim->col_clean_val, a.clearValue.color.uint32, 16);
+        } else {
+            img_col_dirty(cim);
+            img_col_dirty(P_att[c->index].oim);
+        }
+    }
 }
 static void clear_ds(const p_clear_ds *c) {
 #if defined(DM_OHOS)
@@ -1158,6 +1252,18 @@ static void clear_ds(const p_clear_ds *c) {
     if (!begin_pass() || !S.daspect) return;
     VkImageAspectFlags as = (c->depth_mask ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (c->stencil_mask && (S.daspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
     as &= S.daspect; if (!as) return;
+    vkimg_t *dim = P_att[8].im;
+    if (dim && dim->levels == 1 && dim->layers == 1) {
+        if ((as & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+            ((S.pass_open == 2 && P_da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && P_da.clearValue.depthStencil.depth == c->depth) ||
+             ((dim->ds_clean_mask & 1u) && dim->ds_clean_d == c->depth && P_da.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR)))
+            as &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
+        if ((as & VK_IMAGE_ASPECT_STENCIL_BIT) && (c->stencil_mask & 0xff) == 0xff &&
+            ((S.pass_open == 2 && P_sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && P_sa.clearValue.depthStencil.stencil == (uint32_t)c->stencil) ||
+             ((dim->ds_clean_mask & 2u) && dim->ds_clean_s == (uint32_t)c->stencil && P_sa.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR)))
+            as &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
+        if (!as) return;
+    }
     VkClearAttachment a = {as, 0, {.depthStencil = {c->depth, (uint32_t)c->stencil}}};
     VkClearRect r = {scissor_rect(), 0, 1};
     if (S.pass_open == 2 && pass_whole(r.rect) && (!(as & VK_IMAGE_ASPECT_STENCIL_BIT) || (c->stencil_mask & 0xff) == 0xff)) {   // into the load ops
@@ -1166,7 +1272,18 @@ static void clear_ds(const p_clear_ds *c) {
         P_cleared = 1; g_vkst.folded++; return;
     }
     if (!pass_commit()) return;
-    if (r.rect.extent.width && r.rect.extent.height) vkCmdClearAttachments(vk_cmd(), 1, &a, 1, &r);
+    if (r.rect.extent.width && r.rect.extent.height) {
+        vkCmdClearAttachments(vk_cmd(), 1, &a, 1, &r);
+        if (dim && dim->levels == 1 && dim->layers == 1) {
+            if (pass_whole(r.rect)) {
+                if (as & VK_IMAGE_ASPECT_DEPTH_BIT) { dim->ds_clean_mask |= 1u; dim->ds_clean_d = c->depth; }
+                if ((as & VK_IMAGE_ASPECT_STENCIL_BIT) && (c->stencil_mask & 0xff) == 0xff) { dim->ds_clean_mask |= 2u; dim->ds_clean_s = (uint32_t)c->stencil; }
+            } else {
+                if (as & VK_IMAGE_ASPECT_DEPTH_BIT) dim->ds_clean_mask &= ~1u;
+                if (as & VK_IMAGE_ASPECT_STENCIL_BIT) dim->ds_clean_mask &= ~2u;
+            }
+        }
+    }
 }
 
 // ---------------- formats and enums ----------------
@@ -1254,7 +1371,7 @@ static void bind_program(const p_bind_program *bp) {
 }
 typedef struct {
     uint64_t key[3]; uint32_t topo, restart, raster_discard, cull, front, mode, depth_clamp, bias_en;
-    uint32_t dt, dw, df, st, sf[2], sfail[2], szfail[2], szpass[2];
+    uint32_t dt, dw, df, st, sf[2], sfail[2], szfail[2], szpass[2], dbnd;
     uint32_t nattr; struct { uint32_t loc, binding, fmt, off; } attr[16];
     uint32_t nbind; struct { uint32_t binding, stride, rate, divisor; } bind[17];
     uint32_t ncol, cfmt[8], dfmt, samples, a2c, blend_en, logic_en, logic_op, wmask[8];
@@ -1501,14 +1618,16 @@ static VkPipeline build_pipeline(const pkey *k, VkPipelineLayout layout, vkshade
         k->bias_en, 0, 0, 0, 1.0f};
     VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, NULL, 0, (VkSampleCountFlagBits)k->samples, 0, 0, NULL, k->a2c, 0};
     VkStencilOpState sf = {sop(k->sfail[0]), sop(k->szpass[0]), sop(k->szfail[0]), cmpop(k->sf[0]), 0xff, 0xff, 0}, sb = {sop(k->sfail[1]), sop(k->szpass[1]), sop(k->szfail[1]), cmpop(k->sf[1]), 0xff, 0xff, 0};
-    VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, NULL, 0, k->dt, k->dt && k->dw, cmpop(k->df), 0, k->st, sf, sb, 0, 1};
+    VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, NULL, 0, k->dt, k->dt && k->dw, cmpop(k->df), k->dbnd && dbnd_hw_on(), k->st, sf, sb, 0, 1};
     VkPipelineColorBlendAttachmentState cba[8];
     for (uint32_t i = 0; i < k->ncol; i++) cba[i] = (VkPipelineColorBlendAttachmentState){(k->blend_en >> i) & 1, bfac(k->bl[i].src), bfac(k->bl[i].dst), bop(k->bl[i].eq),
-        bfac(k->bl[i].srca), bfac(k->bl[i].dsta), bop(k->bl[i].eqa), k->wmask[i]};
+        bfac(k->bl[i].srca), bfac(k->bl[i].dsta), bop(k->bl[i].eqa), vk_col_write_mask(k->cfmt[i], k->wmask[i])};
     VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, NULL, 0, k->logic_en, (VkLogicOp)k->logic_op, k->ncol, cba, {0, 0, 0, 0}};
-    VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
-                            VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_LINE_WIDTH};
-    VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, sizeof dyn / sizeof *dyn, dyn};
+    VkDynamicState dyn[9] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+                             VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_LINE_WIDTH};
+    uint32_t ndyn = 8;
+    if (k->dbnd && dbnd_hw_on()) dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS;
+    VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, ndyn, dyn};
     VkFormat cf[8]; for (uint32_t i = 0; i < k->ncol; i++) cf[i] = (VkFormat)k->cfmt[i];
     VkFormat df = (VkFormat)k->dfmt;
     int has_stencil = df == VK_FORMAT_D24_UNORM_S8_UINT || df == VK_FORMAT_D32_SFLOAT_S8_UINT || df == VK_FORMAT_S8_UINT;
@@ -1579,11 +1698,11 @@ static inline uint64_t bound_handle(uint64_t h) {
     if (tb > 0xfffffu) tb = 0xfffffu;
     return tb | (s ? s + (uint64_t)S.samp_base : 0) << 20;
 }
-static uint64_t c2_handle(int st, int off) {   // the driver's handle table c2, as dmsh_build.py lays it out
-    if (off >= 0x20 && off < 0x120) return bound_handle(S.tex[st][(off - 0x20) / 8]);
-    if (off >= 0x120 && off < 0x160) return bound_handle(S.img[st][(off - 0x120) / 8]);
-    if (off >= 0x168 && off < 0x568) return bound_handle(S.tex[st][128 + (off - 0x168) / 8]);
-    if (off >= 0x568 && off < 0x968) return bound_handle(S.samp[st][(off - 0x568) / 8]);
+static uint64_t c2_handle(int st, int off) {   // the driver's handle table c2 (dmsh_abi.h)
+    if (off >= DMSH_C2_TEX && off < DMSH_C2_TEX + 32 * DMSH_C2_ROW) return bound_handle(S.tex[st][(off - DMSH_C2_TEX) / DMSH_C2_ROW]);
+    if (off >= DMSH_C2_IMG && off < DMSH_C2_IMG + DMSH_C2_IMG_SLOTS * DMSH_C2_ROW) return bound_handle(S.img[st][(off - DMSH_C2_IMG) / DMSH_C2_ROW]);
+    if (off >= DMSH_C2_SEPTEX && off < DMSH_C2_SEPTEX + DMSH_C2_SEP_SLOTS * DMSH_C2_ROW) return bound_handle(S.tex[st][DMSH_SEPTEX_SLOT0 + (off - DMSH_C2_SEPTEX) / DMSH_C2_ROW]);
+    if (off >= DMSH_C2_SAMP && off < DMSH_C2_SAMP + DMSH_C2_SEP_SLOTS * DMSH_C2_ROW) return bound_handle(S.samp[st][(off - DMSH_C2_SAMP) / DMSH_C2_ROW]);
     return 0;
 }
 static uint32_t ubo_word(int st, int reg, int off) {
@@ -1612,27 +1731,27 @@ static VkBuffer g_c0_dim_buf; static VkDeviceSize g_c0_dim_off;
 static void drv_segment(int st, const vkshader_t *s, int bank, uint8_t *d) {
     memset(d, 0, 0x1000);
     if (bank == 0) {
-        int base = st == 0 ? 0x110 : st == 5 ? 0x310 : st == 1 ? 0x510 : -1;
-        if (base >= 0) for (int r = 0; r < 16; r++) { uint64_t a = S.ssbo[st][r].addr; uint32_t n = (uint32_t)S.ssbo[st][r].size; memcpy(d + base + 16 * r, &a, 8); memcpy(d + base + 16 * r + 8, &n, 4); }
-        if (st != 5) { const float mp = 2047.0f; memcpy(d + 0x610, &mp, 4); memcpy(d + 0x644, &g_draw_binst, 4); }
+        int base = st == 0 ? DMSH_C0_SSBO_VS : st == 1 ? DMSH_C0_SSBO_PS : st == 2 ? DMSH_C0_SSBO_GS : st == 4 ? DMSH_C0_SSBO_DS : st == 5 ? DMSH_C0_SSBO_CS : -1;
+        if (base >= 0) for (int r = 0; r < DMSH_C0_SSBO_SLOTS; r++) { uint64_t a = S.ssbo[st][r].addr; uint32_t n = (uint32_t)S.ssbo[st][r].size; memcpy(d + base + DMSH_C0_ROW * r, &a, 8); memcpy(d + base + DMSH_C0_ROW * r + 8, &n, 4); }
+        if (st != 5) { const float mp = 2047.0f; memcpy(d + DMSH_C0_POINT_SIZE, &mp, 4); memcpy(d + DMSH_C0_BASE_INSTANCE, &g_draw_binst, 4); }
         else {
-            memcpy(d + 0x200, g_dispatch, 12);
-            if (dm_sdk_ounce()) memcpy(d + 4, g_dispatch, 12);   // DMSH_C0_DISPATCH_NVN2: Switch 2 compute reads NumWorkgroups at c0[4..15]
-            for (int r = 0; r < 16; r++) { uint64_t a = S.ubo[5][r].addr; uint32_t n = (uint32_t)S.ubo[5][r].size; memcpy(d + 0x210 + 16 * r, &a, 8); memcpy(d + 0x210 + 16 * r + 8, &n, 4); }
+            memcpy(d + DMSH_C0_DISPATCH, g_dispatch, 12);
+            if (dm_sdk_ounce()) memcpy(d + DMSH_C0_DISPATCH_NVN2, g_dispatch, 12);   // Switch 2 compute reads NumWorkgroups at c0[4..15]
+            for (int r = 0; r < DMSH_C0_CS_UBO_SLOTS; r++) { uint64_t a = S.ubo[5][r].addr; uint32_t n = (uint32_t)S.ubo[5][r].size; memcpy(d + DMSH_C0_CS_UBO + DMSH_C0_ROW * r, &a, 8); memcpy(d + DMSH_C0_CS_UBO + DMSH_C0_ROW * r + 8, &n, 4); }
         }
-    } else if (bank == 24) {
+    } else if (bank == DMSH_PUSH_BANK) {
         memcpy(d, S.push[st == 5 ? 1 : 0], sizeof S.push[0]);
-    } else if (bank == 25) {
-        for (int r = 0; r < 14; r++) {
+    } else if (bank == DMSH_CBSIZE_BANK) {
+        for (int r = 0; r < DMSH_CBSIZE_SLOTS; r++) {
             const p_bind_buf *u = &S.ubo[st][r];
             uint32_t sz = u->addr ? (u->size < 65536 ? (uint32_t)((u->size + 255) & ~255ull) : 65536u) : 0u;
             memcpy(d + 4 * r, &sz, 4);
         }
-    } else if (bank == 27) {
-        // DMSH_SBLEN_BANK (27): bounded storage buffer lengths indexed by the shader's translator storage slot (s0, s1, ...),
+    } else if (bank == DMSH_SBLEN_BANK) {
+        // bounded storage buffer lengths indexed by the shader's translator storage slot (s0, s1, ...),
         // NOT by NVN SSBO register. Each RK_SBUF / RK_UBO_PTR / RK_SBUF_UBO binding in s->b[] is slot 0, 1, 2... in order.
         int slot = 0;
-        for (int i = 0; s && i < s->nbind && slot < 32; i++) {
+        for (int i = 0; s && i < s->nbind && slot < DMSH_SBLEN_SLOTS; i++) {
             const dmsv_bind *b = &s->b[i];
             if (b->kind != RK_SBUF && b->kind != RK_UBO_PTR && b->kind != RK_SBUF_UBO) continue;
             uint64_t a = 0, n = 0;
@@ -1651,7 +1770,7 @@ static void drv_segment(int st, const vkshader_t *s, int bank, uint8_t *d) {
             }
             slot++;
         }
-    } else for (int off = 0x20; off < 0x968; off += 8) { uint64_t h = c2_handle(st, off); memcpy(d + off, &h, 8); }
+    } else for (int off = DMSH_C2_TEX; off < DMSH_C2_SAMP + DMSH_C2_SEP_SLOTS * DMSH_C2_ROW; off += DMSH_C2_ROW) { uint64_t h = c2_handle(st, off); memcpy(d + off, &h, 8); }
 }
 // vk_samp_by_id without the registry lock while no sampler ID was registered with other parameters (g_samp_gen): a 32-slot texture array took the lock
 // per slot, a lock the game thread takes for every texture it registers (DM_NVN_ASYNC). VkSamplers are never destroyed, so a kept handle stays valid
@@ -1743,7 +1862,7 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
     uint8_t sfmt = storage ? b->fmt : 0;
     unsigned ck = ((unsigned)tid * 2654435761u ^ (unsigned)b->dim * 97u ^ (unsigned)(b->flags & 1) ^ (unsigned)sfmt * 131u) % TVC;
     if (tid && g_var_now != 3 && !g_tracing && g_tvc[ck].epoch == g_set_epoch && g_tvc[ck].gen == g_tex_gen && g_tvc[ck].tid == tid && g_tvc[ck].dim == b->dim && g_tvc[ck].arr == (b->flags & 1) && g_tvc[ck].sfmt == sfmt) {
-        ii->imageView = g_tvc[ck].v; if (g_tvc[ck].im) g_tvc[ck].im->last_use = mtl_last_fence() + 1; vk_texdump_note(g_tvc[ck].im);
+        ii->imageView = g_tvc[ck].v; if (g_tvc[ck].im) { g_tvc[ck].im->last_use = mtl_last_fence() + 1; if (storage) img_col_dirty(g_tvc[ck].im); } vk_texdump_note(g_tvc[ck].im);
 #if defined(DM_OHOS)
         if (st == 1 && !storage && P_nfb && g_tvc[ck].im)
             for (int fbi = 0; fbi < P_nfb; fbi++) if (P_fb[fbi].im == g_tvc[ck].im) { ii->imageView = P_fb[fbi].view; break; }
@@ -1760,7 +1879,7 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
 #else
         ii->imageView = vk_tex_view(t, v, b->dim, b->flags & 1, 0, &im);
 #endif
-        if (storage && im) im->gpu_w = 1;
+        if (storage && im) { im->gpu_w = 1; img_col_dirty(im); }
         if (g_tracing || (g_x_logfs && S.sh[1] && S.sh[1]->key == g_x_logfs)) VKLOG("  texture handle %#llx id %d: %ux%u nvn format %#x target %d serial %llu pool %p+%#llx size %#llx → image %p (%ux%u fmt %d layers %u levels %u) view %p", (unsigned long long)h, tid, t->d.width, t->d.height, t->d.format, t->d.target,
                              (unsigned long long)t->serial, (const void *)t->pool, (unsigned long long)t->off, (unsigned long long)t->L.size, (void *)im, im ? im->w : 0, im ? im->h : 0, im ? im->fmt : 0, im ? im->layers : 0, im ? im->levels : 0, (void *)ii->imageView);
         if (im) { im->last_use = mtl_last_fence() + 1; vk_texdump_note(im); vk_watch(im, "sampled"); }
@@ -2093,7 +2212,7 @@ static VkDescriptorImageInfo *ohos_tex_pool_ii(int st, const vkshader_t *s, cons
                                              : vk_tex_view(t, v, b->dim, arr, 0, &im);
                     if (storage && im && !(im->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { iv = VK_NULL_HANDLE; im = NULL; }
                     if (iv) filled++;
-                    if (storage && im && !im->packaged) im->gpu_w = 1;
+                    if (storage && im && !im->packaged) { im->gpu_w = 1; img_col_dirty(im); }
                     if (im) im->last_use = mtl_last_fence() + 1;
                 }
             }
@@ -2334,7 +2453,7 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs) {
                 const view_t *v = NULL; const tex_t *t = NULL; vkimg_t *im = NULL; VkImageView iv = VK_NULL_HANDLE;
                 if (k && g_var_now != 3 && vk_tex_by_id((int)k, &v, &t) && t) {
                     iv = vk_tex_view(t, v, b->dim, b->flags & 1, 0, &im);
-                    if (storage && im) im->gpu_w = 1;
+                    if (storage && im) { im->gpu_w = 1; img_col_dirty(im); }
                     if (im) im->last_use = mtl_last_fence() + 1;
                 }
                 p[k] = (VkDescriptorImageInfo){VK_NULL_HANDLE, iv ? iv : dummy, VK_IMAGE_LAYOUT_GENERAL};
@@ -2509,7 +2628,7 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs) {
 // a new command buffer (g_cmd_gen, gfx_vk_core.c) starts empty. Xenoblade Chronicles 3 docked: ~1,900 draws a frame, each with 10 dynamic-state calls and
 // its binds, most the same as the draw before; the driver's time grows with what is recorded (vkEndCommandBuffer too). DM_VK_X_NOBC=1: everything every draw
 extern uint64_t g_cmd_gen;
-static struct { uint64_t gen; VkViewport vp; VkRect2D sc; float bc[4]; int sm[2], sw[2], sr[2], line; p_poly_offset po; VkPipelineLayout lay; uint32_t nsets, ndofs;
+static struct { uint64_t gen; VkViewport vp; VkRect2D sc; float bc[4]; int sm[2], sw[2], sr[2]; float line, db[2]; p_poly_offset po; VkPipelineLayout lay; uint32_t nsets, ndofs;
                 VkDescriptorSet sets[5]; uint32_t dofs[3 * 96]; VkBuffer vb[17]; VkDeviceSize vo[17]; VkBuffer ib; VkDeviceSize io; VkIndexType it; } g_bc;
 
 static int bc_fresh(void) { if (g_bc.gen != g_cmd_gen || g_x_nobc || g_bc_stale) { g_bc_stale = 0; memset(&g_bc, 0, sizeof g_bc); g_bc.gen = g_cmd_gen; g_bc.it = (VkIndexType)-1; return 1; } return 0; }
@@ -2542,7 +2661,21 @@ static void set_dynamic(VkCommandBuffer cb) {
     if (!BC_SAME(sw, S.swmask)) { vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)S.swmask[0]); vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, (uint32_t)S.swmask[1]); memcpy(g_bc.sw, S.swmask, sizeof g_bc.sw); }
     if (!BC_SAME(sr, S.sref)) { vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)S.sref[0]); vkCmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, (uint32_t)S.sref[1]); memcpy(g_bc.sr, S.sref, sizeof g_bc.sr); }
     if (!BC_SAME(po, S.pofs)) { vkCmdSetDepthBias(cb, S.pofs.units, S.pofs.clamp, S.pofs.factor); g_bc.po = S.pofs; }
-    if (fresh || !g_bc.line) { vkCmdSetLineWidth(cb, 1.0f); g_bc.line = 1; }
+    float lw = 1.0f;
+    if (wline_hw_on() && S.line_width > 0.0f && isfinite(S.line_width)) {
+        float lo = V.props.limits.lineWidthRange[0], hi = V.props.limits.lineWidthRange[1];
+        if (hi < lo) { lo = hi = 1.0f; }
+        lw = S.line_width < lo ? lo : S.line_width > hi ? hi : S.line_width;
+    }
+    if (fresh || g_bc.line != lw) { vkCmdSetLineWidth(cb, lw); g_bc.line = lw; }
+    if (dbnd_hw_on()) {
+        float db[2];
+        if (dbnd_resolve(S.dbnd.on, S.dbnd.lo, S.dbnd.hi, db) == DBND_TEST) {
+            if (fresh || g_bc.db[0] != db[0] || g_bc.db[1] != db[1]) {
+                vkCmdSetDepthBounds(cb, db[0], db[1]); g_bc.db[0] = db[0]; g_bc.db[1] = db[1];
+            }
+        }
+    }
 }
 static int g_no_cull = -1;
 // When the driver refuses a submission (vkEndCommandBuffer), the next ones find the draw it refuses: only draws below a limit are recorded, the limit
@@ -2855,7 +2988,16 @@ static int prepare_draw(int prim, int indexed) {
 #if defined(DM_OHOS)
     if (S.rt_depth_hidden) { has_depth = 0; has_stencil = 0; }
 #endif
-    k.dt = has_depth && S.ds.dt; k.dw = has_depth && S.ds.dw; k.df = S.ds.df; k.st = has_stencil && S.ds.st;
+    float db_b[2];
+    int db_mode = has_depth ? dbnd_resolve(S.dbnd.on, S.dbnd.lo, S.dbnd.hi, db_b) : DBND_OFF;
+    if (db_mode == DBND_EMPTY) return 0;   // impossible depth bounds: no fragment passes (nvn_dbnd.h)
+    k.dt = has_depth && S.ds.dt && (S.ds.df != NVN_COMPARE_FUNC_ALWAYS || S.ds.dw);
+    k.dw = has_depth && S.ds.dw; k.df = S.ds.df; k.st = has_stencil && S.ds.st;
+    if (P_att[8].im) {
+        if (k.dw) P_att[8].im->ds_clean_mask &= ~1u;
+        if (k.st && stencil_draw_may_write(k.dt)) P_att[8].im->ds_clean_mask &= ~2u;
+    }
+    k.dbnd = dbnd_hw_on() && db_mode == DBND_TEST;
     if (g_x_depthvs && k.key[0] == g_x_depthvs) k.df = g_x_depthfunc;
     if (g_x_logfs && S.sh[1] && S.sh[1]->key == g_x_logfs) VKLOG("logfs: present %llu pass %d (%ux%u, %llu draws before): depth attachment %d test %d (state %d) func %u write %u; depth range %.9g %.9g; viewport %.1f %.1f %.1f %.1f",
         (unsigned long long)g_tex_frame, g_sub_pass - 1, S.pass_w, S.pass_h, (unsigned long long)g_pass_draws, has_depth, k.dt, S.ds.dt, k.df, k.dw, S.dnear, S.dfar, S.vp[0][0], S.vp[0][1], S.vp[0][2], S.vp[0][3]);
@@ -2948,10 +3090,19 @@ static int prepare_draw(int prim, int indexed) {
     #define SRC1F(x) ((x) >= 0x10 && (x) <= 0x13)
     k.dual = (k.blend_en & 1) && S.sh[1] && !k.raster_discard && (SRC1F(k.bl[0].src) || SRC1F(k.bl[0].dst) || SRC1F(k.bl[0].srca) || SRC1F(k.bl[0].dsta));
     #undef SRC1F
-    if (g_x_fsoutmask && !k.dual && S.sh[1]) for (int i = 0; i < S.ncol; i++) {
-        if (k.wmask[i] && !(S.sh[1]->out_locs & (1u << i))) {
-            static int reports; if (reports++ < 16) VKLOG("FS_OUT_MASK: FS %016llx outputs %#x disables slot %u mask %#x", (unsigned long long)S.sh[1]->key, S.sh[1]->out_locs, i, k.wmask[i]);
+    // Output numbers the fragment shader does not write (or slots >= 1 under dual-source blending, where spv_dual remaps location 1 to location 0 index 1):
+    // zero write mask and disable blending, matching Maxwell hardware and upstream nvn_mtl.m:20214-20224 (avoids UB on Vulkan/Maleoon when wmask is non-zero).
+    if (g_x_fsoutmask && S.sh[1] && !k.raster_discard) {
+        int dual_ok = k.dual && (S.sh[1]->out_locs & 2u) && !(S.sh[1]->out_locs & ~3u);
+        for (int i = 0; i < S.ncol; i++) {
+            int unwritten = !(S.sh[1]->out_locs & (1u << i)) || (dual_ok && i >= 1);
+            if (!unwritten) continue;
+            if (k.wmask[i] && g_tracing)
+                VKLOG("  FS_OUT_MASK: FS %016llx outputs %#x disables slot %u mask %#x%s",
+                      (unsigned long long)S.sh[1]->key, S.sh[1]->out_locs, i, k.wmask[i], dual_ok && i >= 1 ? " (dual)" : "");
             k.wmask[i] = 0;
+            k.blend_en &= ~(1u << i);
+            memset(&k.bl[i], 0, sizeof k.bl[i]);
         }
     }
     k.clip_neg1 = !g_depth_zero;
@@ -2999,6 +3150,11 @@ static int prepare_draw(int prim, int indexed) {
         uint64_t kh = fnv(1469598103934665603ull, &k, sizeof k); VKLOG("ubo: present %llu pipeline %p key %016llx um %llx/%llx im %llx/%llx", (unsigned long long)g_tex_frame, (void *)p, (unsigned long long)kh,
               (unsigned long long)k.um[0], (unsigned long long)k.um[1], (unsigned long long)k.im[0], (unsigned long long)k.im[1]); }
     g_vkst.draws++; if (++g_pass_draws > g_vkst.max_pass_draws) g_vkst.max_pass_draws = g_pass_draws;
+    if (!k.raster_discard && S.sh[1]) {
+        for (int ci = 0; ci < S.ncol && ci < 8; ci++) {
+            if (k.wmask[ci]) { img_col_dirty(P_att[ci].im); img_col_dirty(P_att[ci].oim); }
+        }
+    }
     if (p != S.bound_pipe) { uint64_t tb = g_prof_on ? tick() : 0; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); S.bound_pipe = p; if (g_prof_on) g_prof_ns[4] += tick() - tb; }
     set_dynamic(cb);
     if (var == 1) { vkCmdSetDepthBias(cb, 0, 0, 0); memset(&g_bc.po, 0xff, sizeof g_bc.po); }
@@ -3051,36 +3207,24 @@ static VkBuffer quad_index_buffer(uint32_t *nq) {
     pthread_mutex_unlock(&mu);
     return b;
 }
-// quads: a triangle list of indices made on the CPU (from the game's index buffer for indexed draws)
+// quads and quad strips: expanded on the CPU via the shared nvn_expand_primitive (nvn_primitive.h)
 static int quad_indices(uint32_t count, const uint8_t *src, int itype, int32_t first, VkBuffer *buf, VkDeviceSize *off) {
     uint32_t nq = count / 4; if (!nq) return 0;
     uint32_t *d = vk_scratch((VkDeviceSize)nq * 6 * 4, 4, buf, off);
-    for (uint32_t q = 0; q < nq; q++) for (int k = 0; k < 6; k++) {
-        static const int pat[6] = {0, 1, 2, 0, 2, 3}; uint32_t i = q * 4 + (uint32_t)pat[k];
-        d[q * 6 + k] = !src ? (uint32_t)first + i : itype == 0 ? src[i] : itype == 1 ? ((const uint16_t *)src)[i] : ((const uint32_t *)src)[i];
-    }
-    return (int)(nq * 6);
+    unsigned bytes = itype == 0 ? 1 : itype == 1 ? 2 : 4;
+    uint32_t n = nvn_expand_primitive(d, src, count, bytes, 7, 0, 0);
+    if (!src && first) for (uint32_t i = 0; i < n; i++) d[i] += (uint32_t)first;
+    return (int)n;
 }
-// quad strips (NVN primitive 8): expand pairs (A,B),(C,D) -> (A,B,D),(A,D,C) (upstream aa25ab150:
-// preserves A-D diagonal, CCW winding, A first for flat shading, and respects primitive restart).
 static int quad_strip_indices(uint32_t count, const uint8_t *src, int itype, uint32_t first, int restart_on, VkBuffer *buf, VkDeviceSize *off) {
     if (count < 4) return 0;
     uint32_t max_q = (count - 2) / 2;
     uint32_t *d = vk_scratch((VkDeviceSize)max_q * 6 * 4, 4, buf, off);
+    unsigned bytes = itype == 0 ? 1 : itype == 1 ? 2 : 4;
     uint32_t restart = itype == 0 ? 0xffu : itype == 1 ? 0xffffu : 0xffffffffu;
-    uint32_t q[4] = {0, 0, 0, 0}; int run = 0; uint32_t out = 0;
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t v = !src ? first + i : itype == 0 ? src[i] : itype == 1 ? ((const uint16_t *)src)[i] : ((const uint32_t *)src)[i];
-        if (src && restart_on && v == restart) { run = 0; continue; }
-        q[run++] = v;
-        if (run == 4) {
-            d[out++] = q[0]; d[out++] = q[1]; d[out++] = q[3];
-            d[out++] = q[0]; d[out++] = q[3]; d[out++] = q[2];
-            q[0] = q[2]; q[1] = q[3];
-            run = 2;
-        }
-    }
-    return (int)out;
+    uint32_t n = nvn_expand_primitive(d, src, count, bytes, 8, src && restart_on, restart);
+    if (!src && first) for (uint32_t i = 0; i < n; i++) d[i] += first;
+    return (int)n;
 }
 // ---------------- transform feedback ----------------
 // NVN's capture state (OP_TF_BIND / OP_TF_STATE). Each capturing draw (feedback on, a vertex shader translated with Xfb: shader_vk.py xfb_layout) is a Vulkan capture of its own:
@@ -3291,11 +3435,21 @@ static void draw_idx(const p_draw_idx *d) {
     uint32_t inst = d->instances ? (uint32_t)d->instances : 1;
     { static int n; if (n < 12 && (d->itype == 0 || d->ind || (uint32_t)d->count > (1u << 20) || inst > (1u << 16))) { n++;
         VKLOG("unusual indexed draw: itype %d count %u instances %u indirect %#llx prim %d base vertex %d", d->itype, (unsigned)d->count, inst, (unsigned long long)d->ind, d->prim, d->base_vertex); } }
-    if (d->ind) { VkBuffer b; VkDeviceSize o; bc_index(cb, ib, io, it); if (vk_buf_at(d->ind, 20, &b, &o)) if (!(dbg_draw() & 1) && g_ok) vkCmdDrawIndexedIndirect(cb, b, o, 1, 20); return; }
+    if (d->ind) {
+        if (d->itype == 0 && !V.has_u8) { VKRED_ONCE(59, "indirect draw with 8-bit indices on device without VK_EXT_index_type_uint8: skipped"); return; }
+        VkBuffer b; VkDeviceSize o; bc_index(cb, ib, io, it); if (vk_buf_at(d->ind, 20, &b, &o)) if (!(dbg_draw() & 1) && g_ok) vkCmdDrawIndexedIndirect(cb, b, o, 1, 20); return;
+    }
     if (prim == 7) { VkBuffer b; VkDeviceSize o; int n = quad_indices((uint32_t)d->count, (const uint8_t *)(uintptr_t)d->ibuf, d->itype, 0, &b, &o); if (!n) return;
         bc_index(cb, b, o, VK_INDEX_TYPE_UINT32); if (!(dbg_draw() & 1) && g_ok) vkCmdDrawIndexed(cb, (uint32_t)n, inst, 0, d->base_vertex, (uint32_t)d->base_instance); return; }
     if (exp_qs) { VkBuffer b; VkDeviceSize o; int n = quad_strip_indices((uint32_t)d->count, (const uint8_t *)(uintptr_t)d->ibuf, d->itype, 0, S.prim_restart, &b, &o); if (!n) return;
         bc_index(cb, b, o, VK_INDEX_TYPE_UINT32); if (!(dbg_draw() & 1) && g_ok) vkCmdDrawIndexed(cb, (uint32_t)n, inst, 0, d->base_vertex, (uint32_t)d->base_instance); return; }
+    if (d->itype == 0 && !V.has_u8) {   // CPU widen u8 -> u16 when VK_EXT_index_type_uint8 is absent
+        uint32_t cnt = (uint32_t)d->count;
+        const uint8_t *src = (const uint8_t *)(uintptr_t)d->ibuf;
+        uint16_t *w = vk_scratch((VkDeviceSize)cnt * 2, 2, &ib, &io);
+        for (uint32_t i = 0; i < cnt; i++) w[i] = src[i];
+        it = VK_INDEX_TYPE_UINT16; isz = 2;
+    }
     if (io % isz) { VKRED_ONCE(57, "index buffer offset not aligned to its index size"); return; }
     bc_index(cb, ib, io, it);
     if (!(dbg_draw() & 1) && g_ok) { int xf = xfb_begin(cb); vkCmdDrawIndexed(cb, (uint32_t)d->count, inst, 0, d->base_vertex, (uint32_t)d->base_instance); if (xf) xfb_end(cb, prim, (uint32_t)d->count, inst); }
@@ -3516,7 +3670,7 @@ static void copy_b2t(const p_copy_b2t *c, int to_texture) {
         b = sb; r.bufferOffset = so; r.bufferRowLength = 0; r.bufferImageHeight = 0;
     }
     if (g_watch_off >= 0) { char w[96]; snprintf(w, sizeof w, "buffer copy %s (buffer %#llx, %dx%d)", to_texture ? "destination" : "source", (unsigned long long)c->src, c->r.width, c->r.height); vk_watch(im, w); }
-    if (to_texture) { vkCmdCopyBufferToImage(cb, b, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r); im->gpu_w = 1; }
+    if (to_texture) { vkCmdCopyBufferToImage(cb, b, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r); im->gpu_w = 1; img_col_dirty(im); }
     else { vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, b, 1, &r);
         void vk_gpu_wrote(uint64_t a, uint64_t n); vkpool_t *p = vk_pool_of(c->src, 1); vk_gpu_wrote(c->src, p ? p->hi - c->src : 1); }   // (to the pool's end: the copy's extent in memory is not worked out here)
     vk_img_barrier_all(cb);
@@ -3643,6 +3797,7 @@ static bool copy_d32_r32(VkCommandBuffer cb, vkimg_t *s, vkimg_t *d, VkImageSubr
     vkCmdCopyBufferToImage(cb, b, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &t);
     vk_img_barrier_all(cb);
     d->gpu_w = 1;
+    img_col_dirty(d);
 #if defined(DM_OHOS)
     vk_tex_mark_write(d);
 #endif
@@ -3665,7 +3820,7 @@ static void copy_t2t(const p_copy_t2t *c) {
     // to both images' levels, a copy with nothing left is skipped
     int32_t sw = (int32_t)(s->w >> ss.mipLevel ? s->w >> ss.mipLevel : 1), sh = (int32_t)(s->h >> ss.mipLevel ? s->h >> ss.mipLevel : 1);
     int32_t dw = (int32_t)(d->w >> ds.mipLevel ? d->w >> ds.mipLevel : 1), dh = (int32_t)(d->h >> ds.mipLevel ? d->h >> ds.mipLevel : 1);
-    p_copy_t2t k = *c; c = &k; d->gpu_w = 1;
+    p_copy_t2t k = *c; c = &k; d->gpu_w = 1; d->ds_clean_mask = 0; img_col_dirty(d);
 #if defined(DM_OHOS)
     vk_tex_mark_write(d);
 #endif
@@ -3709,7 +3864,7 @@ static void clear_tex(const p_clear_tex *c) {
         else VKLOG("clear texture: rgba %.4f %.4f %.4f %.4f", c->c.f[0], c->c.f[1], c->c.f[2], c->c.f[3]); }
     vk_end_pass();
     vkimg_t *im = vk_tex(c->tex); if (!im) return;
-    VkCommandBuffer cb = vk_cmd(); vk_tex_prepare(cb, im); vk_img_barrier_all(cb); im->gpu_w = 1;
+    VkCommandBuffer cb = vk_cmd(); vk_tex_prepare(cb, im); vk_img_barrier_all(cb); im->gpu_w = 1; im->ds_clean_mask = 0; img_col_dirty(im);
     VkImageSubresourceLayers l = sub_of(im, &c->view, c->has_view, c->r.zoffset);
     VkImageSubresourceRange rg = {l.aspectMask, l.mipLevel, 1, l.baseArrayLayer, im->layers > 1 ? (uint32_t)(c->r.depth ? c->r.depth : 1) : 1};
     if (c->r.xoffset || c->r.yoffset || (uint32_t)c->r.width < (im->w >> l.mipLevel) || (uint32_t)c->r.height < (im->h >> l.mipLevel)) VKRED_ONCE(71, "partial texture clear: the whole level is cleared");
@@ -3718,6 +3873,33 @@ static void clear_tex(const p_clear_tex *c) {
     vk_img_barrier_all(cb);
 }
 
+int vk_cs_sb_masks(uint64_t serial, uint32_t *ro, uint32_t *wr) {
+#if defined(DM_OHOS)
+    extern vkshader_t *vk_shader_cached(uint64_t key, int stage);
+    const prog_t *p = own_prog_find(serial);
+    if (!p) return 0;
+    uint8_t k[8];
+    for (unsigned i = 0; i < 6; i++) {
+        if (!prog_key(p, i, k)) break;
+        vkshader_t *s = vk_shader_cached(key64(k), 5);
+        if (!s) continue;
+        uint32_t rmask = 0, wmask = 0;
+        for (int bi = 0; bi < s->nbind; bi++) {
+            const dmsv_bind *b = &s->b[bi];
+            if (b->kind == RK_SBUF_UBO) return 0;   // indirect pointer: keep conservative
+            if (b->kind != RK_SBUF || b->reg < 0 || b->reg >= 16) continue;
+            uint32_t bit = 1u << b->reg;
+            if (bi >= 64 || ((s->sb_rw_mask >> bi) & 1)) wmask |= bit;
+            else rmask |= bit;
+        }
+        *ro = rmask; *wr = wmask;
+        return 1;
+    }
+#else
+    (void)serial; (void)ro; (void)wr;
+#endif
+    return 0;
+}
 // ---------------- the record walker ----------------
 static int rt_colors_same(const p_set_rt *r) {
     int n = r->n > 8 ? 8 : r->n; if (n != S.rt_n) return 0;
@@ -4153,17 +4335,21 @@ static void exec_ops(const uint8_t *p) {
         // a replay stage on this backend (the Metal side skips tessellated draws too, nvn_mtl.m's draw gate);
         // BOTW sets it once at boot. Recorded and ignored, so the op does not fall into the unknown-op default.
         case OP_PATCH_SIZE: break;
-        // OP_DEPTH_BOUNDS (nvnCommandBufferSetDepthBoundsTest): the Metal replay stores it in S.dbnd and re-applies
-        // it on the encoder (nvn_mtl.m:20933); the Vulkan pipelines here do not enable the depth-bounds test, so the
-        // recorded values have no stage to apply to. Acknowledged and ignored, as OP_PATCH_SIZE above - a run once
-        // logs it once (VKRED_ONCE) and in-game BotW hits it (measured 2026-12-06), so the silence is deliberate.
-        case OP_DEPTH_BOUNDS: break;
-        // OP_LINE_WIDTH (nvnLineWidth, upstream added it to the record stream after the merge base): the Metal
-        // replay stores it in S.line_width and then ignores it at every draw (nvn_mtl.m:24372 et al) - Vulkan
-        // draws line width from the pipeline's dynamic state, and this port's translated pipelines set none for
-        // the fill modes NVN games use. Same answer here: acknowledge the op so it does not hit the unknown-op
-        // default (measured: BOTW in-game, two lines then silence - VKRED_ONCE).
-        case OP_LINE_WIDTH: break;
+        // OP_DEPTH_BOUNDS (nvnCommandBufferSetDepthBounds): evaluated through nvn_dbnd.h dbnd_resolve();
+        // DBND_EMPTY skips draws even without hardware depthBounds, and DBND_TEST uses dynamic depth bounds when V.has_depth_bounds.
+        case OP_DEPTH_BOUNDS: {
+            S.dbnd = *(const p_depth_bounds *)a;
+            static int dbl;
+            if (dbl++ < 8) VKLOG("OP_DEPTH_BOUNDS: on=%d lo=%g hi=%g hw=%d", S.dbnd.on, S.dbnd.lo, S.dbnd.hi, dbnd_hw_on());
+            break;
+        }
+        // OP_LINE_WIDTH (nvnLineWidth): forwarded to vkCmdSetLineWidth when V.has_wide_lines, otherwise clamped to 1.0f.
+        case OP_LINE_WIDTH: {
+            S.line_width = ((const p_line_width *)a)->w;
+            static int lwl;
+            if (lwl++ < 8) VKLOG("OP_LINE_WIDTH: w=%g range=[%g,%g] hw=%d", S.line_width, V.props.limits.lineWidthRange[0], V.props.limits.lineWidthRange[1], wline_hw_on());
+            break;
+        }
         case OP_PUSH_CONST: {
             const p_push_const *b = (const p_push_const *)a;
             int g = b->compute ? 1 : 0;

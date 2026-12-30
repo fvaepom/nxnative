@@ -52,6 +52,33 @@ void dm_perf_replay_thread(void) {
     LOG("[perf] replay thread on CPUs%s", l);
 }
 
+// Keep hot emulator threads (Vulkan replay, completion, present, guest main) off the 4x-slower little cluster.
+// On Kirin 9010 (12 logical CPUs, cpufreq unreadable to apps) cpu0-3 are ~4.4x slower than cpu4-11;
+// HarmonyOS otherwise parks NVN queue replay (54% CPU) on cpu0 for minutes. DM_PIN_REPLAY overrides or 0 disables.
+void dm_perf_pin_fast(const char *tag) {
+    const char *e = getenv("DM_PIN_REPLAY");
+    if (e && !strcmp(e, "0")) return;
+    cpu_set_t set; char l[96];
+    if (e && *e) {
+        if (dm_perf_pin_cpus(e, &set, l, sizeof l)) return;
+    } else {
+        long n = sysconf(_SC_NPROCESSORS_CONF);
+        if (n < 10) return;   // only skip 0-3 when big.LITTLE layout clearly has 4+ fast cores above 0-3
+        if (n > 32) n = 32;
+        if (!dm_perf_pin_cpus("big", &set, l, sizeof l)) {
+            // readable cpufreq: already selected exact big cores
+        } else {
+            CPU_ZERO(&set); size_t o = 0; l[0] = 0;
+            for (long c = 4; c < n; c++) { CPU_SET(c, &set); o += snprintf(l + o, sizeof l - o, " %ld", c); }
+        }
+    }
+    if (sched_setaffinity(0, sizeof set, &set)) {
+        LOG("[perf] pin_fast(%s): sched_setaffinity refused (%s)", tag, strerror(errno));
+        return;
+    }
+    LOG("[perf] pin_fast(%s): pinned to CPUs%s", tag, l);
+}
+
 // For the NVN queue replay thread, which nothing of this platform layer runs on: it is found by its name once and pinned by
 // thread ID. On the P70 Pro+ (2026-11-24) the frame gains nothing from it: a loop pinned to each CPU in turn takes about 6.2 s
 // on cpu0-3 and 1.4 s on cpu4-11 (little cores first, then one fast cluster; the clocks themselves cannot be read), and unpinned

@@ -31,7 +31,7 @@ MAP = str(GAME.table('shader_map.tsv'))
 XLATE_DLL = a.xlate or str(TOOLS / 'dmsh_xlate_bin/dmsh_xlate.dll')
 STAGES = {'vs': 0, 'ps': 1, 'gs': 2, 'hs': 3, 'ds': 4, 'cs': 5}   # NVN stage numbers
 # Storage buffers are bound from a 256-byte boundary below their address (gfx_vk_exec.c SB_ALIGN, the same number): Vulkan's largest minStorageBufferOffsetAlignment, so a multiple of
-# every device's; the translator offsets every storage access by the address's distance from that boundary (Program.cs QueryHostStorageBufferOffsetAlignment)
+# every device's; Program.cs does not emit lead-offset math, so gfx_vk_shader.c spv_sbuf_lead_offset() patches storage accesses at load time using DMSH_SBLEN_BANK.
 SB_ALIGN = 256
 # The subgroup operations the Maleoon driver cannot compile, rewritten as a one-lane subgroup (dmsh_build.spv_single_lane).
 # On by default for this port: the device this backend targets is a Maleoon 910, and the alternative is a driver crash, not

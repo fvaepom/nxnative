@@ -65,7 +65,13 @@ static char g_root[1024], g_save[1024], g_temp[1024];
 static _Atomic int g_game_started;   // dm_main runs the guest once per process: a second start would run two guests on one window
 static _Atomic uint32_t g_pending_pad_players;
 static _Atomic int g_have_pending_pad_players;
-static void *start_trampoline(void *unused) { (void)unused; dm_ohos_game_start(g_root, g_save, g_temp); return NULL; }
+static void *start_trampoline(void *unused) {
+    (void)unused;
+    extern void dm_perf_pin_fast(const char *);
+    dm_perf_pin_fast("guest-main");
+    dm_ohos_game_start(g_root, g_save, g_temp);
+    return NULL;
+}
 // startGame(root: string, save: string, temp: string): the sandbox's files dir, save dir and temp dir; returns at once
 static napi_value js_start(napi_env env, napi_callback_info info) {
     napi_value argv[3] = {0}; size_t argc = 3; napi_get_cb_info(env, info, &argc, argv, NULL, NULL);

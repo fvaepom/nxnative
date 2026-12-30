@@ -1,0 +1,44 @@
+#version 450
+// Port of upstream dm/gfx/msl/ixc.metal: convert indirect quad (prim=7) / fan (prim=6) draws into indexed indirect args + uint32 indices.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer Rec { uint rec[]; };
+layout(set = 0, binding = 1) readonly buffer Ib { uint ib_words[]; };
+layout(set = 0, binding = 2) writeonly buffer OutIdx { uint out_idx[]; };
+layout(set = 0, binding = 3) writeonly buffer OutArgs { uint out_args[]; };
+layout(push_constant) uniform P {
+    uint prim;   // 6 = fan, 7 = quads
+    uint isz;    // 0 = non-indexed arrays, 1 = u8, 2 = u16, 4 = u32
+    uint ilen;   // byte length of Ib
+    uint cap;    // max output indices
+} pc;
+
+uint load_idx(uint x) {
+    uint byte_off = x * pc.isz;
+    if (byte_off + pc.isz > pc.ilen) return 0u;
+    uint w = ib_words[byte_off >> 2u];
+    uint sh = (byte_off & 3u) * 8u;
+    if (pc.isz == 1u) return (w >> sh) & 0xffu;
+    if (pc.isz == 2u) return (w >> sh) & 0xffffu;
+    return w;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint n = rec[0];
+    uint raw_m = pc.prim == 7u ? (n / 4u) * 6u : (pc.prim == 6u ? (n >= 3u ? (n - 2u) * 3u : 0u) : n);
+    uint m = min(raw_m, pc.cap);
+    if (pc.isz == 0u) {
+        if (i == 0u) {
+            out_args[0] = m; out_args[1] = rec[1]; out_args[2] = 0u; out_args[3] = rec[2]; out_args[4] = rec[3];
+        }
+        return;
+    }
+    if (i == 0u) {
+        out_args[0] = m; out_args[1] = rec[1]; out_args[2] = 0u; out_args[3] = rec[3]; out_args[4] = rec[4];
+    }
+    if (i >= m) return;
+    uint t = i / 3u, c = i % 3u;
+    uint p = pc.prim == 7u ? (t / 2u) * 4u + (c != 0u ? c + (t & 1u) : 0u)
+           : pc.prim == 6u ? (c != 0u ? t + c : 0u) : i;
+    out_idx[i] = load_idx(rec[2] + p);
+}

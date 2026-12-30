@@ -144,12 +144,12 @@ static int parse_program_header(const char *line, int *out_idx) {
 static int apply_kv(prof_pool_t *pool, dm_game_t *g, unsigned *req, const char *k, const char *v, const char *v2) {
     uint64_t u = 0;
     int iv = 0;
-    if (!strcmp(k, "build_module")) {
+    if (!strcmp(k, "build_module") || !strcmp(k, "builds")) {   // OHOS: legacy packs use "builds"
         if (!v || !*v || !v2 || !*v2 || g->nbuild_modules >= DM_GAME_MAX_BUILDS) return 0;
         g->build_modules[g->nbuild_modules++] = (dm_game_pair_t){pool_dup(pool, v), pool_dup(pool, v2)};
         return 1;
     }
-    if (!strcmp(k, "display_version")) {
+    if (!strcmp(k, "display_version") || !strcmp(k, "versions")) {   // OHOS: legacy packs use "versions"
         if (!v || !*v || !v2 || !*v2 || g->ndisplay_versions >= DM_GAME_MAX_BUILDS) return 0;
         g->display_versions[g->ndisplay_versions++] = (dm_game_pair_t){pool_dup(pool, v), pool_dup(pool, v2)};
         return 1;
@@ -222,6 +222,14 @@ static int apply_kv(prof_pool_t *pool, dm_game_t *g, unsigned *req, const char *
     else if (!strcmp(k, "upscaler_n")) { if (!parse_int(v, &iv) || iv < 0) return 0; g->upscaler_n = iv; }
     else if (!strcmp(k, "nvn_api_major")) { if (!parse_int(v, &iv)) return 0; g->nvn_api_major = iv; }
     else if (!strcmp(k, "nvn_api_minor")) { if (!parse_int(v, &iv)) return 0; g->nvn_api_minor = iv; }
+    // OHOS: retired keys emitted by older pre-532970aab .nxpk packs (BotW, Celeste, TotK on device)
+    else if (!strcmp(k, "nmod") || !strcmp(k, "mem_map_limit") || !strcmp(k, "screen_aspect") ||
+             !strcmp(k, "alloc_big_align") || !strcmp(k, "pso_mtl4") || !strcmp(k, "enc_thread") ||
+             !strcmp(k, "has_shared_font") || !strcmp(k, "tex_flush_upload") || !strcmp(k, "tex_dirty_upload") ||
+             !strcmp(k, "tex_dyn_slots") || !strcmp(k, "tex_copy_staging_build") || !strcmp(k, "tex_copy_staging_pc") ||
+             !strcmp(k, "draw_barriers_game") || !strcmp(k, "vconv_range") || !strcmp(k, "has_device_api")) {
+        return 1;
+    }
     else return 0;
     return 1;
 }
@@ -362,6 +370,11 @@ static int parse_text_locked(char *text, const char *source) {
     int has_prog0 = 0;
     for (int i = 0; i < nprogs; i++) {
         if (tmp_progs[i].program == 0) has_prog0 = 1;
+        // OHOS: packs built before upstream 532970aab omit title_id; fall back to id for backwards compatibility.
+        if (!(req[i] & REQ_TITLE_ID) && (req[i] & REQ_ID) && tmp_progs[i].id) {
+            tmp_progs[i].title_id = tmp_progs[i].id;
+            req[i] |= REQ_TITLE_ID;
+        }
         if ((req[i] & REQ_ALL) != REQ_ALL || tmp_progs[i].nmod <= 0) {
             fprintf(stderr, "[RED] game_profile: %s: [program %d] missing required field(s):%s%s%s%s%s\n",
                     src, tmp_progs[i].program,

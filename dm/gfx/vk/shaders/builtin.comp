@@ -1,0 +1,22 @@
+#version 450
+// Port of upstream dm/gfx/msl/builtin.metal: 4 embedded Maxwell query/delta compute kernels.
+// mode: 0 = q_val0, 1 = q_val8, 2 = q_dlt0, 3 = q_dlt8. Uses uvec2 pairs (no shaderInt64 required).
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer Src { uvec2 s[]; };
+layout(set = 0, binding = 1) writeonly buffer Dst { uvec2 d[]; };
+layout(push_constant) uniform P { uint count; uint mode; } pc;
+
+uvec2 sub64(uvec2 a, uvec2 b) {
+    uint lo = a.x - b.x;
+    uint borrow = (a.x < b.x) ? 1u : 0u;
+    return uvec2(lo, a.y - b.y - borrow);
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= pc.count) return;
+    if (pc.mode == 0u) d[id] = s[id * 2u];
+    else if (pc.mode == 1u) d[id] = s[id * 2u + 1u];
+    else if (pc.mode == 2u) d[id] = sub64(s[id * 4u + 2u], s[id * 4u]);
+    else d[id] = sub64(s[id * 4u + 3u], s[id * 4u + 1u]);
+}

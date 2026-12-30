@@ -1225,6 +1225,13 @@ static uint64_t spv_sbuf_write_mask(const uint32_t *w, uint32_t nw, const dmsv_b
     return mask;
 }
 #endif
+vkshader_t *vk_shader_cached(uint64_t key, int stage) {
+    struct { uint64_t key; uint64_t stage; } hk = {key, (uint64_t)stage};
+    pthread_mutex_lock(&g_sh_mu);
+    vkshader_t *s = nvn_hm_get(&g_shaders, &hk);
+    pthread_mutex_unlock(&g_sh_mu);
+    return (s && s != (void *)1) ? s : NULL;
+}
 vkshader_t *vk_shader(uint64_t key, int stage) {
     bundle_auto();
     struct { uint64_t key; uint64_t stage; } hk = {key, (uint64_t)stage};
@@ -1698,6 +1705,8 @@ VkBuffer vk_support_buffer(void) { return static_buf(0); }
 VkBuffer vk_zero_buffer(void) { return static_buf(1); }
 #if defined(DM_OHOS)
 static VkBuffer g_seen_buf;
+static VkDeviceMemory g_seen_mem;
+static uint8_t g_seen_coherent = 1;
 static uint32_t *g_seen_map;
 static uint8_t g_seen_done[VK_SEEN_CAP];
 static pthread_mutex_t g_seen_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1708,11 +1717,19 @@ VkBuffer vk_seen_buffer(void) {
     if (!g_seen_buf) {
         VkBuffer nb; VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, (VkDeviceSize)VK_SEEN_CAP * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE};
         VKCHK(vkCreateBuffer(V.dev, &bi, NULL, &nb)); VkMemoryRequirements req; vkGetBufferMemoryRequirements(V.dev, nb, &req);
-        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size,
-            vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)};
+        uint32_t mt = vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
+        if (mt == UINT32_MAX)
+            mt = vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+        uint8_t coh = (V.mem.memoryTypes[mt].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size, mt};
         VkDeviceMemory m; VKCHK(vkAllocateMemory(V.dev, &ai, NULL, &m)); VKCHK(vkBindBufferMemory(V.dev, nb, m, 0));
         void *p = NULL; VKCHK(vkMapMemory(V.dev, m, 0, VK_WHOLE_SIZE, 0, &p)); memset(p, 0, (size_t)VK_SEEN_CAP * 4);
+        if (!coh) {
+            VkMappedMemoryRange mr = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, m, 0, VK_WHOLE_SIZE};
+            vkFlushMappedMemoryRanges(V.dev, 1, &mr);
+        }
+        g_seen_mem = m;
+        g_seen_coherent = coh;
         g_seen_map = (uint32_t *)p;
         __atomic_store_n(&g_seen_buf, nb, __ATOMIC_RELEASE);
     }
@@ -1722,14 +1739,26 @@ VkBuffer vk_seen_buffer(void) {
 uint32_t vk_seen_poll(void) {
     uint32_t *m = __atomic_load_n(&g_seen_map, __ATOMIC_ACQUIRE);
     if (!m) return 0;
+    extern uint64_t g_tex_frame;
+    static uint64_t last_frame = UINT64_MAX;
+    uint64_t f = __atomic_load_n(&g_tex_frame, __ATOMIC_RELAXED);
+    if (f == last_frame) return 0;
+    last_frame = f;
+    if (!g_seen_coherent) {
+        VkMappedMemoryRange mr = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, g_seen_mem, 0, VK_WHOLE_SIZE};
+        vkInvalidateMappedMemoryRanges(V.dev, 1, &mr);
+    }
     uint32_t newly = 0, total = 0;
-    for (uint32_t i = 1; i < VK_SEEN_CAP; i++) {
-        if (!g_seen_done[i]) {
-            if (__atomic_load_n(&m[i], __ATOMIC_RELAXED)) { g_seen_done[i] = 1; newly++; }
-        }
-        if (g_seen_done[i]) total++;
+    const uint64_t *m64 = (const uint64_t *)m;
+    for (uint32_t q = 0; q < VK_SEEN_CAP / 2; q++) {
+        uint64_t v = m64[q];
+        if (!v) continue;
+        uint32_t i0 = q * 2, i1 = i0 + 1;
+        if (i0 >= 1 && (uint32_t)v && !g_seen_done[i0]) { g_seen_done[i0] = 1; newly++; }
+        if (i1 >= 1 && (uint32_t)(v >> 32) && !g_seen_done[i1]) { g_seen_done[i1] = 1; newly++; }
     }
     if (newly) {
+        for (uint32_t i = 1; i < VK_SEEN_CAP; i++) if (g_seen_done[i]) total++;
         extern uint64_t g_tex_gen;
         g_tex_gen++;
         static int slog;
@@ -1742,7 +1771,15 @@ void vk_seen_clear(uint32_t tid) {
     if (tid >= VK_SEEN_CAP) return;
     g_seen_done[tid] = 0;
     uint32_t *m = __atomic_load_n(&g_seen_map, __ATOMIC_ACQUIRE);
-    if (m) __atomic_store_n(&m[tid], 0, __ATOMIC_RELAXED);
+    if (m) {
+        __atomic_store_n(&m[tid], 0, __ATOMIC_RELAXED);
+        if (!g_seen_coherent) {
+            VkDeviceSize atom = V.props.limits.nonCoherentAtomSize; if (!atom) atom = 64;
+            VkDeviceSize off = ((VkDeviceSize)tid * 4) & ~(atom - 1);
+            VkMappedMemoryRange mr = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, g_seen_mem, off, atom};
+            vkFlushMappedMemoryRanges(V.dev, 1, &mr);
+        }
+    }
 }
 #endif
 // a shader's c1 constants: copied once into a buffer of their own (the bundle bytes do not change)

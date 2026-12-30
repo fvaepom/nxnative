@@ -61,7 +61,8 @@ int mtl_present_screen_wait_timeout(double period, uint64_t timeout_ns, uint64_t
     (void)period; (void)timeout_ns; if (waited_ns) *waited_ns = 0; return 1;
 }
 void mtl_present_wait_texture(uint64_t ticket, uint64_t copy) { (void)copy; mtl_present_wait(ticket); }
-void mtl_present_progress(uint64_t *queued, uint64_t *done) { if (queued) *queued = 0; if (done) *done = 0; }
+extern void vk_present_progress(uint64_t *queued, uint64_t *done);
+void mtl_present_progress(uint64_t *queued, uint64_t *done) { vk_present_progress(queued, done); }
 static _Atomic uint64_t g_rec_frame;
 void mtl_present_recorded(uint64_t frame) { uint64_t w = atomic_load(&g_rec_frame); while (frame > w && !atomic_compare_exchange_weak(&g_rec_frame, &w, frame)) {} }
 
@@ -188,14 +189,20 @@ void mtl_prog_snapshot(prog_t *copy, const prog_t *source) { *copy = *source; }
 // is copied, so the worker replays closed nodes while the game thread still records. The Vulkan replay fills one command buffer per
 // submission serially, so streaming stays off and the job is enqueued when recording ends - the path this port already uses.
 int mtl_sub_stream_on(void) { return 0; }
-int mtl_sub_can_coalesce(int has_write) { (void)has_write; return 0; }
-void mtl_sub_coalesce_step(void) {}
+extern int vk_sub_can_coalesce(int has_write);
+extern void vk_sub_coalesce_step(void);
+int mtl_sub_can_coalesce(int has_write) { return vk_sub_can_coalesce(has_write); }
+void mtl_sub_coalesce_step(int sync_barrier, int ub_changed, int queue_switch) {
+    (void)sync_barrier; (void)ub_changed; (void)queue_switch;
+    vk_sub_coalesce_step();
+}
 uint64_t mtl_reg_gen_now(void) { return 0; }
 void mtl_sub_set_reg_gen(uint64_t rg) { (void)rg; }
+extern int vk_cs_sb_masks(uint64_t serial, uint32_t *ro, uint32_t *wr);
 void mtl_cs_sb_masks(uint64_t serial, uint32_t *ro, uint32_t *wr) {
-    (void)serial;
     if (ro) *ro = 0;
     if (wr) *wr = 0xffffu;
+    if (ro && wr) (void)vk_cs_sb_masks(serial, ro, wr);
 }
 // Reached only for a job already open for streaming (j->open), which never happens here; the snapshot itself is the same copy.
 void mtl_prog_snapshot_pin(prog_t *copy, const prog_t *source) { *copy = *source; }
@@ -234,7 +241,7 @@ void mtl_dispatch_barrier_stats(uint64_t *a, uint64_t *b, uint64_t *c, uint64_t 
 void mtl_hybrid_stats(uint64_t *a, uint64_t *b, uint64_t *c) { *a = *b = *c = 0; }
 void mtl_gsb_stats(uint64_t *a, uint64_t *b) { *a = *b = 0; }
 void mtl_tf_stats(uint64_t v[4]) { for (int i = 0; i < 4; i++) v[i] = 0; }
-void mtl_pool_stats(uint64_t s[6]) { for (int i = 0; i < 6; i++) s[i] = 0; }
+void mtl_pool_stats(uint64_t s[POOL_STATS]) { for (int i = 0; i < POOL_STATS; i++) s[i] = 0; }
 void mtl_cshoist_stats(uint64_t *a, uint64_t *b, uint64_t *c) { *a = *b = 0; for (int i = 0; i < 8; i++) c[i] = 0; }
 void mtl_geohoist_stats(uint64_t *a, uint64_t *b, uint64_t *c) { *a = *b = 0; for (int i = 0; i < 6; i++) c[i] = 0; }
 void mtl_geomesh_stats(uint64_t *a, uint64_t *b, uint64_t *c, uint64_t *d, uint64_t *e) { *a = *b = *c = *d = 0; for (int i = 0; i < 4; i++) e[i] = 0; }

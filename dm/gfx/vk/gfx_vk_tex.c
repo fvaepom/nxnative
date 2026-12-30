@@ -7,6 +7,8 @@
 #include "gfx_vk.h"
 #include "nvn_tex.h"
 #include "../gfx/tex/nvn_deswizzle.h"
+#include "nvn_dirty.h"
+#include "nvn_aniso.h"
 #include "nvn_hmap.h"
 #include <string.h>
 #define BCDEC_STATIC
@@ -14,10 +16,7 @@
 #define BCDEC_IMPLEMENTATION
 #include "../third_party/bcdec/bcdec.h"
 
-int nvn_dirty_since_span(const void *span, const void *addr, size_t len, uint64_t stamp);
-const void *nvn_dirty_span(const void *addr, size_t len);
-void nvn_dirty_protect(const void *addr, size_t len); void nvn_dirty_release(const void *addr, size_t len); uint64_t nvn_dirty_released(void); int nvn_dirty_runs(void);
-uint64_t nvn_dirty_now(void);
+void nvn_dirty_release(const void *addr, size_t len); uint64_t nvn_dirty_released(void); int nvn_dirty_runs(void);
 int nvn_ft_written(const tex_t *t);
 
 // ---------------- formats ----------------
@@ -546,6 +545,8 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track
             }
         }
     }
+    im->ds_clean_mask = 0;
+    im->col_clean_valid = 0;
     free(sp_buf);
 }
 static int packaged_tex(const tex_t *t);
@@ -898,6 +899,7 @@ static int lin_copy(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {   // 1 = th
     if (im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im);
     VkBufferImageCopy r = {o, (uint32_t)(stride / f->bpb), 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {im->w, im->h, 1}};
     vkCmdCopyBufferToImage(cb, b, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    im->col_clean_valid = 0;
     return 1;
 }
 static int packaged_tex(const tex_t *t) {
@@ -1093,9 +1095,22 @@ enum { TREG_OLD = 3 };
 typedef struct { tex_t t; view_t v; uint8_t ok, has_v; uint64_t seq; } treg_ver;
 typedef struct { treg_ver cur; treg_ver *old; } treg_t;   // old: TREG_OLD earlier versions, newest first (allocated at the first rewrite)
 static treg_t *g_treg; static int g_ntreg;
+static uint64_t *g_treg_occ; static int g_ntreg_occ;   // 1-bit occupancy map mirroring g_treg[id].cur.ok (under g_rmu)
 uint64_t g_tex_gen = 1;   // changes whenever a texture ID is registered again or views go (gfx_vk_exec.c's per-submission view cache)
 uint64_t g_samp_gen = 1;  // changes whenever a sampler ID is registered with other parameters (gfx_vk_exec.c samp_cached and the descriptor set memo)
 static samp_par *g_sreg; static uint8_t *g_sreg_ok; static VkSampler *g_samp; static int g_nsreg;
+static uint64_t *g_sreg_occ; static int g_nsreg_occ;   // 1-bit occupancy map mirroring g_sreg_ok[sid] (under g_rmu)
+static inline void occ_grow(uint64_t **bm, int *nwords, int nslots) {
+    int need = (nslots + 63) >> 6;
+    if (need <= *nwords) return;
+    *bm = realloc(*bm, (size_t)need * sizeof(uint64_t));
+    memset(*bm + *nwords, 0, (size_t)(need - *nwords) * sizeof(uint64_t));
+    *nwords = need;
+}
+static inline void occ_set(uint64_t *bm, int id, int on) {
+    uint64_t bit = 1ull << (id & 63);
+    if (on) bm[id >> 6] |= bit; else bm[id >> 6] &= ~bit;
+}
 // Samplers as a bind saw them. Super Mario Odyssey hands out sampler IDs from a cache of slots and registers a slot again with other parameters while a command
 // buffer it has not submitted yet still binds that ID: the first pass of its bloom (a 400x228 chain, the level read chosen by the sampler's LOD range 0..0) bound a
 // sampler that was then registered again as LOD 1..1 to 3..3, and read the chain's previous upsampled level. The bloom came out 2.7 times too strong for that frame:
@@ -1119,7 +1134,7 @@ void vk_tex_drop_pool(const void *pool) {   // pool finalized: retire its descri
     int dropped = 0;
     for (int i = 0; i < g_ntreg; i++) {
         if (g_treg[i].cur.ok && (const void *)g_treg[i].cur.t.pool == pool) {
-            g_treg[i].cur.ok = 0; dropped++;
+            g_treg[i].cur.ok = 0; if (g_treg_occ) occ_set(g_treg_occ, i, 0); dropped++;
 #if defined(DM_OHOS)
             vk_seen_clear((uint32_t)i);
 #endif
@@ -1143,13 +1158,53 @@ void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     const char *lt = getenv("DM_VK_LOG_TID"); if (lt && tid == atoi(lt)) VKLOG("reg tex %d: serial %llu pool %p+%#llx", tid, (unsigned long long)(t ? t->serial : 0), (const void *)(t ? t->pool : NULL), (unsigned long long)(t ? t->off : 0));
     uint64_t seq = nvn_jobs_queued();
     pthread_mutex_lock(&g_rmu);
-    if (tid >= g_ntreg) { int n = tid + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (tid >= g_ntreg) { int n = tid + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; occ_grow(&g_treg_occ, &g_ntreg_occ, n); }
     g_tex_gen++; treg_t *r = &g_treg[tid];
     if (r->cur.ok && seq) {   // keep the one replaced for the jobs queued before this registration
         if (!r->old) r->old = calloc(TREG_OLD, sizeof *r->old);
         if (r->old) { memmove(r->old + 1, r->old, sizeof *r->old * (TREG_OLD - 1)); r->old[0] = r->cur; }
     }
     r->cur.ok = t != NULL; if (t) r->cur.t = *t; r->cur.has_v = v != NULL; if (v) r->cur.v = *v; r->cur.seq = seq;
+    occ_set(g_treg_occ, tid, r->cur.ok);
+    pthread_mutex_unlock(&g_rmu);
+}
+void mtl_unreg_tex_range(int base, int count) {
+    if (base < 0) { count += base; base = 0; }
+    if (count <= 0) return;
+    uint64_t seq = nvn_jobs_queued();
+    pthread_mutex_lock(&g_rmu);
+    int end = base + count;
+    if (end > g_ntreg) end = g_ntreg;
+    if (base < end && g_treg_occ) {
+        int changed = 0;
+        int w0 = base >> 6, w1 = (end - 1) >> 6;
+        for (int w = w0; w <= w1; w++) {
+            uint64_t mask = ~0ull;
+            if (w == w0) mask &= (~0ull << (base & 63));
+            if (w == w1 && (end & 63)) mask &= (1ull << (end & 63)) - 1ull;
+            uint64_t bits = g_treg_occ[w] & mask;
+            if (!bits) continue;
+            g_treg_occ[w] &= ~bits;
+            while (bits) {
+                int b = __builtin_ctzll(bits);
+                bits &= bits - 1;
+                int tid = (w << 6) + b;
+                treg_t *r = &g_treg[tid];
+                if (r->cur.ok) {
+                    if (seq) {
+                        if (!r->old) r->old = calloc(TREG_OLD, sizeof *r->old);
+                        if (r->old) { memmove(r->old + 1, r->old, sizeof *r->old * (TREG_OLD - 1)); r->old[0] = r->cur; }
+                    }
+                    r->cur.ok = 0; r->cur.has_v = 0; r->cur.seq = seq;
+                    changed = 1;
+#if defined(DM_OHOS)
+                    vk_seen_clear((uint32_t)tid);
+#endif
+                }
+            }
+        }
+        if (changed) g_tex_gen++;
+    }
     pthread_mutex_unlock(&g_rmu);
 }
 void mtl_set_tex_pool_n(int n) { (void)n; }
@@ -1162,6 +1217,7 @@ void vk_tex_pool_move(int from, int to, int count) {
         g_treg = realloc(g_treg, (size_t)n * sizeof *g_treg);
         memset(g_treg + g_ntreg, 0, (size_t)(n - g_ntreg) * sizeof *g_treg);
         g_ntreg = n;
+        occ_grow(&g_treg_occ, &g_ntreg_occ, n);
     }
     for (int i = 0; i < count; i++) {
         int s = from + i, d = to + i;
@@ -1170,11 +1226,15 @@ void vk_tex_pool_move(int from, int to, int count) {
         if (s < g_ntreg && g_treg[s].cur.ok) {
             g_treg[d] = g_treg[s];
             memset(&g_treg[s], 0, sizeof g_treg[s]);
+            occ_set(g_treg_occ, d, 1);
+            occ_set(g_treg_occ, s, 0);
         } else {
             memset(&g_treg[d], 0, sizeof g_treg[d]);
+            occ_set(g_treg_occ, d, 0);
             if (s < g_ntreg) {
                 free(g_treg[s].old);
                 memset(&g_treg[s], 0, sizeof g_treg[s]);
+                occ_set(g_treg_occ, s, 0);
             }
         }
 #if defined(DM_OHOS)
@@ -1211,7 +1271,10 @@ static VkSampler make_sampler(const samp_par *p) {
     ci.mipmapMode = p->minf == 4 || p->minf == 5 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     ci.addressModeU = wrap(p->ws); ci.addressModeV = wrap(p->wt); ci.addressModeW = wrap(p->wr);
     ci.mipLodBias = p->lod_bias;
-    ci.anisotropyEnable = p->aniso > 1.0f; ci.maxAnisotropy = p->aniso > V.max_aniso ? V.max_aniso : p->aniso;
+    static int aniso_env = -1;
+    if (aniso_env < 0) aniso_env = nvn_aniso_env(getenv("DM_NVN_ANISO"));
+    float aniso = nvn_aniso_floor(p->minf, p->magf, p->cmp_mode, p->reduction, p->lod_min, p->lod_max, p->aniso, aniso_env);
+    ci.anisotropyEnable = aniso > 1.0f; ci.maxAnisotropy = aniso > V.max_aniso ? V.max_aniso : aniso;
     ci.compareEnable = p->cmp_mode == 1; ci.compareOp = cmp_op(p->cmp_func);
     // 非 mip 过滤忽略 LOD 范围，只读基础层；保留 mip 过滤的显式零上限。
     // Vulkan 允许负 minLod，但要求 maxLod >= minLod。
@@ -1234,18 +1297,54 @@ static VkSampler make_sampler(const samp_par *p) {
     return s;
 }
 volatile int g_vk_samp_log;   // DM_VK_SAMP_LOG=<n> (live, gfx_vk_exec.c x_read): the next n sampler registrations, in time order with the replay's lines
+void mtl_unreg_samp_range(int base, int count) {
+    if (base < 0) { count += base; base = 0; }
+    if (count <= 0) return;
+    pthread_mutex_lock(&g_rmu);
+    int end = base + count;
+    if (end > g_nsreg) end = g_nsreg;
+    if (base < end && g_sreg_occ) {
+        int changed = 0;
+        int w0 = base >> 6, w1 = (end - 1) >> 6;
+        for (int w = w0; w <= w1; w++) {
+            uint64_t mask = ~0ull;
+            if (w == w0) mask &= (~0ull << (base & 63));
+            if (w == w1 && (end & 63)) mask &= (1ull << (end & 63)) - 1ull;
+            uint64_t bits = g_sreg_occ[w] & mask;
+            if (!bits) continue;
+            g_sreg_occ[w] &= ~bits;
+            while (bits) {
+                int b = __builtin_ctzll(bits);
+                bits &= bits - 1;
+                int sid = (w << 6) + b;
+                if (g_sreg_ok[sid]) {
+                    sreg_ver *o = g_sold + (size_t)sid * SREG_OLD;
+                    memmove(o + 1, o, sizeof *o * (SREG_OLD - 1));
+                    o[0] = (sreg_ver){g_sreg[sid], g_sseq[sid]};
+                    g_sreg_ok[sid] = 0;
+                    g_samp[sid] = VK_NULL_HANDLE;
+                    g_sseq[sid] = __atomic_add_fetch(&g_sregs, 1, __ATOMIC_RELEASE);
+                    changed = 1;
+                }
+            }
+        }
+        if (changed) __atomic_fetch_add(&g_samp_gen, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_rmu);
+}
 void mtl_reg_samp(int sid, const samp_par *sp) {
     if (sid < 0) return;
+    if (!sp) { mtl_unreg_samp_range(sid, 1); return; }
     if (g_vk_samp_log > 0) { extern uint64_t g_tex_frame; g_vk_samp_log--; LOG("[vk] sampler registered: id %d lod %g..%g min %d (present %llu, thread %d)", sid, sp->lod_min, sp->lod_max, sp->minf, (unsigned long long)g_tex_frame, (int)gettid()); }
     pthread_mutex_lock(&g_rmu);
     if (sid >= g_nsreg) { int n = sid + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_samp = realloc(g_samp, n * sizeof *g_samp);
         g_sseq = realloc(g_sseq, n * sizeof *g_sseq); g_sold = realloc(g_sold, (size_t)n * SREG_OLD * sizeof *g_sold);
         memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_samp + g_nsreg, 0, (n - g_nsreg) * sizeof *g_samp); memset(g_sseq + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sseq);
-        memset(g_sold + (size_t)g_nsreg * SREG_OLD, 0, (size_t)(n - g_nsreg) * SREG_OLD * sizeof *g_sold); g_nsreg = n; }
+        memset(g_sold + (size_t)g_nsreg * SREG_OLD, 0, (size_t)(n - g_nsreg) * SREG_OLD * sizeof *g_sold); g_nsreg = n; occ_grow(&g_sreg_occ, &g_nsreg_occ, n); }
     if (!g_sreg_ok[sid] || memcmp(&g_sreg[sid], sp, sizeof *sp)) {
         sreg_ver *o = g_sold + (size_t)sid * SREG_OLD;
         if (g_sreg_ok[sid]) { memmove(o + 1, o, sizeof *o * (SREG_OLD - 1)); o[0] = (sreg_ver){g_sreg[sid], g_sseq[sid]}; }
-        g_sreg[sid] = *sp; g_sreg_ok[sid] = 1; g_samp[sid] = VK_NULL_HANDLE; g_sseq[sid] = __atomic_add_fetch(&g_sregs, 1, __ATOMIC_RELEASE); __atomic_fetch_add(&g_samp_gen, 1, __ATOMIC_RELEASE); }   // samplers are cached by parameters below
+        g_sreg[sid] = *sp; g_sreg_ok[sid] = 1; occ_set(g_sreg_occ, sid, 1); g_samp[sid] = VK_NULL_HANDLE; g_sseq[sid] = __atomic_add_fetch(&g_sregs, 1, __ATOMIC_RELEASE); __atomic_fetch_add(&g_samp_gen, 1, __ATOMIC_RELEASE); }   // samplers are cached by parameters below
     pthread_mutex_unlock(&g_rmu);
 }
 static nvn_hmap g_samp_cache = {.klen = sizeof(samp_par)};   // samp_par → VkSampler (VkSamplers are never destroyed: few distinct parameter sets)

@@ -39,7 +39,7 @@ for prof in sorted((DM / 'games').glob('*/game.tsv')):
         fails += 1
         continue
     for b in blocks:
-        for req in ('id', 'name', 'program_id', 'modules'):
+        for req in ('id', 'title_id', 'name', 'program_id', 'modules'):
             if not b.get(req):
                 print(f'{tid} program {b["program"]}: missing {req}')
                 fails += 1
