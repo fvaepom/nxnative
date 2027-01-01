@@ -453,10 +453,10 @@ static uint64_t g_gmem_ver = 1;
 static int g_shadow_pools;
 static uint32_t vk_pool_mem_type(uint32_t bits, int *coherent_out) {
 #if defined(DM_OHOS)
-    // Off unless DM_VK_POOL_CACHED=1 asks for it (zfix). 0.8.9 preferred a HOST_CACHED type for the pools. On the Maleoon 935 (driver 0x4fbccf1f, Mate 80)
-    // the pages a pool got from its first whole copy (memcpy into the mapping, and its flush when the type is not coherent) never reached the GPU: a
-    // game frame slot whose data was written before that copy and never again draws from zeros (FFT's title: one frame in three black). Only the GPU-side
-    // copies of the staged sync arrive there; the host mapping reads the right bytes all along
+    // Off unless DM_VK_POOL_CACHED=1 asks for it; 0.8.9 preferred a HOST_CACHED type for the pools. The default was turned off while looking for FFT's title
+    // flicker (one frame in three black, Maleoon 935) and stayed off: that flicker's cause was vk_pool_ensure's stamp (zfix-stamp), not the memory type
+    // (cached and coherent flickered alike before it), so restoring the 0.8.9 default takes an A/B on that device, nothing more. The log lines name the
+    // type each pool got
     static int cached = -1;
     if (cached < 0) { const char *e = getenv("DM_VK_POOL_CACHED"); cached = e && atoi(e); }
     if (cached) {

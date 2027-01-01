@@ -946,6 +946,7 @@ static void vd3_draw(uint8_t kind, const void *dp) {   // draw, draw_idx and dis
     if (r->n >= VD3_MAX) return;
     int pass = g_sub_pass - 1;
     if (pass != g_vd3_last_pass) { uint32_t di = r->n++; r->off[di] = r->len; r->kind[di] = 3; r->pass[di] = (uint8_t)pass; g_vd3_last_pass = pass; vd3_rs(r); if (r->n >= VD3_MAX) return; }
+    uint32_t di = r->n++; r->off[di] = r->len; r->kind[di] = kind; r->pass[di] = (uint8_t)pass;   // the draw's own record (without it its fields read as the pass record's)
     vd3_record(r, kind, dp);
 }
 static inline float half2f(uint16_t h) { uint32_t s = (uint32_t)(h >> 15) << 31, e = (h >> 10) & 31, m = h & 1023, f;
@@ -4804,23 +4805,13 @@ static void prof_sig(int sig, siginfo_t *si, void *ucv) { (void)sig; (void)si; u
         for (int k = 0; k < 6; k++) { uint64_t r = 0; if (fp && !(fp & 7) && fp >= sp && fp - sp < 0x400000) { r = ((const uint64_t *)(uintptr_t)fp)[1] & 0x7fffffffffull; fp = ((const uint64_t *)(uintptr_t)fp)[0]; } else fp = 0; atomic_store(&g_prof_st[i][k], r); } } }
 #if defined(DM_OHOS)
 #include <sys/tgkill.h>
-#include <dirent.h>
 // OHOS has no SIGEV_THREAD_ID: a SIGEV_SIGNAL timer signals the whole process and the handler runs on whichever thread takes it (sampling tid 0x100b that
 // way recorded the replay thread's calls). A sampler thread sends SIGPROF to the one tid, so the handler runs on that thread's own context
 static void *prof_tgkill(void *a) { int tid = (int)(intptr_t)a; for (;;) { usleep(1000); tgkill((int)getpid(), tid, SIGPROF); } return NULL; }
-// DM_VK_PROF unset: look up the guest fill worker (0x100b Thread_0) by its /proc comm and sample that, so this build can profile it without a ctl env line
-static pid_t prof_find_worker(void) { DIR *d = opendir("/proc/self/task"); if (!d) return 0; struct dirent *de; pid_t r = 0;
-    while ((de = readdir(d))) { if (de->d_name[0] < '0' || de->d_name[0] > '9') continue; char p[80]; snprintf(p, sizeof p, "/proc/self/task/%s/comm", de->d_name);
-        FILE *f = fopen(p, "r"); if (!f) continue; char b[64] = {0}; int ok = fgets(b, sizeof b, f) != NULL; fclose(f);
-        if (ok && strstr(b, "0x100b")) { r = (pid_t)atoi(de->d_name); break; } }
-    closedir(d); return r; }
 #endif
 static void prof_tick(void) {
     // armed by the first DM_VK_PROF=1 it sees, read every 64 frames: a ctl.txt env line can start it after loading (Xenoblade Chronicles 3 crashed loading a save with it on from start-up)
     static int on; static unsigned chk; static uint64_t last; if (!on && !(chk++ & 63)) { const char *e = getenv("DM_VK_PROF"); on = e && atoi(e);
-#if defined(DM_OHOS)
-        if (!on && !e) { pid_t ft = prof_find_worker(); if (ft > 0) { char tb[24]; snprintf(tb, sizeof tb, "%d", (int)ft); setenv("DM_VK_PROF_TID", tb, 1); setenv("DM_VK_PROF", "1", 1); on = 1; } }
-#endif
         if (on) { Dl_info d0; if (dladdr((void *)prof_tick, &d0)) { g_prof_lo = (uintptr_t)d0.dli_fbase; g_prof_hi = g_prof_lo + 0x4000000; }
             struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = prof_sig; sa.sa_flags = SA_SIGINFO | SA_RESTART; sigaction(SIGPROF, &sa, NULL);
             // DM_VK_PROF_TID=<tid>: sample that thread of the process instead (its CPU-time clock; e.g. the game's main thread), and DM_VK_PROF_OUT=<file>: append the raw samples (leaf pc, lr) there
